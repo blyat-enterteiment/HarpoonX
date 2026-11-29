@@ -3,13 +3,15 @@ import pandas as pd
 
 ASSETS = ["TMF", "SPXS"]
 
-def inputs(data):
+def inputs(data, slow_period: int = 26):
+    if slow_period <= 12:
+        raise ValueError("The slow MACD period must exceed the fast period of 12")
     def panel(field):
         return data.pivot(index='date', columns='symbol', values=field)[ASSETS]
     op,cl,split,div = map(panel, ('open','close','split','dividend'))
     days = pd.to_datetime(op.index)
     px = cl * split.cumprod()
-    macd = px.ewm(span=12,adjust=False).mean()-px.ewm(span=26,adjust=False).mean()
+    macd = px.ewm(span=12,adjust=False).mean()-px.ewm(span=slow_period,adjust=False).mean()
     hist = macd-macd.ewm(span=9,adjust=False).mean()
     v = hist.diff()
     event = (hist<0)&(v>0)&(v.shift()<=0)
