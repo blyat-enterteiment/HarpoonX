@@ -685,7 +685,13 @@ def runtime_tick(raw: dict[str, Any]) -> dict[str, Any]:
         if panel_path and Path(panel_path).is_file()
         else None
     )
-    return tick(
+    meta_config = raw["config"].get("quant", {}).get("haciMeta", {})
+    meta_result = None
+    if meta_config.get("enabled", False):
+        from .haci_meta import tick as meta_tick
+        meta_result = meta_tick(raw.get("haci_development_panel"), meta_config,
+                                raw.get("optimizer_binding", {}), raw["optimizer_asof"])
+    result = tick(
         panel,
         config,
         raw.get("optimizer_binding", {}),
@@ -693,6 +699,9 @@ def runtime_tick(raw: dict[str, Any]) -> dict[str, Any]:
         paper=raw["config"].get("mode") == "paper",
         live_drawdown=raw.get("drawdown_fraction", 0),
     )
+    if meta_result is not None:
+        result["haci_meta"] = meta_result
+    return result
 
 
 def paired_lower(values: np.ndarray, family: int, seed: int = 1701) -> float:
