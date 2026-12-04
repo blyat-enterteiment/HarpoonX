@@ -685,12 +685,7 @@ def runtime_tick(raw: dict[str, Any]) -> dict[str, Any]:
         if panel_path and Path(panel_path).is_file()
         else None
     )
-    meta_config = raw["config"].get("quant", {}).get("haciMeta", {})
-    meta_result = None
-    if meta_config.get("enabled", False):
-        from .haci_meta import tick as meta_tick
-        meta_result = meta_tick(raw.get("haci_development_panel"), meta_config,
-                                raw.get("optimizer_binding", {}), raw["optimizer_asof"])
+    # The original optimizer completes first and does not consume HACI weights.
     result = tick(
         panel,
         config,
@@ -699,8 +694,22 @@ def runtime_tick(raw: dict[str, Any]) -> dict[str, Any]:
         paper=raw["config"].get("mode") == "paper",
         live_drawdown=raw.get("drawdown_fraction", 0),
     )
-    if meta_result is not None:
-        result["haci_meta"] = meta_result
+    try:
+        meta_config = raw["config"].get("quant", {}).get("haciMeta", {})
+        if meta_config.get("enabled", False):
+            from .haci_meta import tick as meta_tick
+            if config.get("statePath") and Path(config["statePath"]).resolve() == Path(meta_config["statePath"]).resolve():
+                raise ValueError("HACI_SEPARATE_JOURNAL_REQUIRED")
+            result["haci_meta"] = meta_tick(
+                raw.get("haci_development_panel"), meta_config,
+                raw.get("optimizer_binding", {}), raw["optimizer_asof"],
+            )
+    except Exception as exc:
+        # Do not expose DSNs, filesystem paths or panel content from exceptions.
+        token = str(exc)
+        safe = token if len(token) <= 96 and token.startswith("HACI_") and token.isascii() and token.replace("_", "").isalnum() else type(exc).__name__
+        result["haci_meta"] = {"status": "SHADOW_BLOCKED", "reason": safe,
+                               "execution_allowed": False, "trade_authorization": False}
     return result
 
 
