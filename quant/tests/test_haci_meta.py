@@ -138,18 +138,15 @@ class TestHaciMeta(unittest.TestCase):
             tick(None,cfg,BINDING,NOW)
 
 
-def test_full_batch_replay_and_cohort(tmp_path):
-    cfg = {"enabled": True, "statePath": str(tmp_path / "meta.sqlite")}
-    a = {**event(), "instrument": "TMF"}
-    b = {**event(), "instrument": "TMV"}
-    first = tick(panel([a, b]), cfg, BINDING, NOW)
-    second = tick(panel([b, a]), cfg, BINDING, NOW)
-    assert first["applied"] == 2 and second["applied"] == 0
-    assert first["state"] == second["state"]
-    with pytest.raises(ValueError, match="HACI_LATE_COHORT"):
-        tick(panel([{**event(), "instrument": "SPXS"}]), cfg, BINDING, NOW)
 
-def test_observed_requires_verified_producer(tmp_path):
-    cfg = {"enabled": True, "statePath": str(tmp_path / "meta.sqlite")}
-    with pytest.raises(ValueError, match="HACI_OBSERVED_PRODUCER_UNVERIFIED"):
-        tick({**panel([event()]), "origin": "OBSERVED"}, cfg, BINDING, NOW)
+    def test_observed_without_manifest_rejected(self):
+        with self.assertRaisesRegex(ValueError, "HACI_PINNED_MANIFEST_REQUIRED"):
+            tick({**panel([event()]), "origin": "OBSERVED"}, self.cfg, BINDING, NOW)
+
+    def test_old_new_event_rejected_without_mutation(self):
+        a = {**event(), "campaign_id": "first"}
+        b = {**event(), "campaign_id": "second", "mature_at": "2025-01-07T00:00:00+00:00"}
+        before = tick(panel([a, b]), self.cfg, BINDING, NOW)
+        with self.assertRaisesRegex(ValueError, "HACI_NEW_LATE_EVENT"):
+            tick(panel([{**a, "campaign_id": "late"}]), self.cfg, BINDING, NOW)
+        self.assertEqual(tick(panel([a,b]), self.cfg, BINDING, NOW)["state"], before["state"])
