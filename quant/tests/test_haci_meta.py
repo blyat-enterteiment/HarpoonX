@@ -136,3 +136,20 @@ class TestHaciMeta(unittest.TestCase):
         feed.write_bytes(b + b"\n")
         with self.assertRaisesRegex(ValueError,"HACI_BUNDLE_BYTES"):
             tick(None,cfg,BINDING,NOW)
+
+
+def test_full_batch_replay_and_cohort(tmp_path):
+    cfg = {"enabled": True, "statePath": str(tmp_path / "meta.sqlite")}
+    a = {**event(), "instrument": "TMF"}
+    b = {**event(), "instrument": "TMV"}
+    first = tick(panel([a, b]), cfg, BINDING, NOW)
+    second = tick(panel([b, a]), cfg, BINDING, NOW)
+    assert first["applied"] == 2 and second["applied"] == 0
+    assert first["state"] == second["state"]
+    with pytest.raises(ValueError, match="HACI_LATE_COHORT"):
+        tick(panel([{**event(), "instrument": "SPXS"}]), cfg, BINDING, NOW)
+
+def test_observed_requires_verified_producer(tmp_path):
+    cfg = {"enabled": True, "statePath": str(tmp_path / "meta.sqlite")}
+    with pytest.raises(ValueError, match="HACI_OBSERVED_PRODUCER_UNVERIFIED"):
+        tick({**panel([event()]), "origin": "OBSERVED"}, cfg, BINDING, NOW)
