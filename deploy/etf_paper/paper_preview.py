@@ -163,3 +163,52 @@ def cycle(quant, db, env=os.environ, emit=print):
     sha,fresh=checked('JOURNAL',save,db,day,obj)
     if fresh: emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
     return 'preview_insufficient_display' if obj['capacity_shortfalls'] else 'preview_recorded'
+
+
+def data_preflight(quant, emit=print):
+    """Read-only connectivity probe, not an opening plan or executable quote."""
+    from datetime import timedelta
+    results = {}
+    def probe(name, fn):
+        try:
+            value = fn()
+            results[name] = {"status": "ok"}
+            return value
+        except StageFailure as exc:
+            results[name] = {"status": "failed", "http": exc.http_status,
+                             "kind": exc.kind}
+        except Exception as exc:
+            results[name] = {"status": "failed", "kind": type(exc).__name__}
+        return None
+    def calendar_session():
+        clock = quant.api('/v2/clock')
+        day = datetime.fromisoformat(clock['timestamp']).astimezone(MARKET).date()
+        rows = quant.api('/v2/calendar', {'start': str(day-timedelta(days=10)), 'end': str(day)})
+        days = [datetime.fromisoformat(row['date']).date() for row in rows]
+        return max(d for d in days if d <= day)
+    day = probe('CALENDAR', lambda: checked('CALENDAR', calendar_session))
+    if day is not None:
+        probe('SIGNAL', lambda: checked('SIGNAL', quant.today_signal, day))
+    else:
+        results['SIGNAL'] = {"status": "skipped"}
+    symbols = ('TMF', 'TMV', 'TQQQ', 'SPXL', 'HIBL', 'HCMT')
+    for symbol in symbols:
+        def asset(s=symbol):
+            a = quant.api('/v2/assets/'+s)
+            if a.get('symbol') != s or a.get('status') != 'active' or a.get('tradable') is not True:
+                raise Block('unsupported_asset')
+            if type(a.get('fractionable')) is not bool or (s == 'HCMT' and a['fractionable']):
+                raise Block('unexpected_capability')
+            return True
+        probe('ASSET_'+symbol, lambda: checked('ASSETS', asset))
+    def quote_coverage():
+        q = quant.api('/v2/stocks/quotes/latest', {'symbols': ','.join(symbols), 'feed': 'sip'}, data=True)['quotes']
+        if not all(s in q and q[s].get('t') for s in symbols):
+            raise Block('incomplete_quote_coverage')
+        return True
+    probe('SIP_QUOTES', lambda: checked('QUOTES', quote_coverage))
+    obj = {'session': str(day) if day else None, 'checks': results,
+           'all_pass': all(v['status']=='ok' for v in results.values()),
+           'opening_validated': False, 'submissions_enabled': False}
+    emit('KEY6030_DATA_PREFLIGHT '+payload(obj))
+    return obj
