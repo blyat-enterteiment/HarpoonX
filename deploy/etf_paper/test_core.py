@@ -173,3 +173,34 @@ class DiagnosticTests(unittest.TestCase):
             raise pp.Block("outside_regular_opening")
         with self.assertRaisesRegex(pp.Block, "outside_regular_opening"):
             pp.checked("CLOCK", fail)
+
+
+class DataPreflightTests(unittest.TestCase):
+    def test_independent_checks_no_order_mutation(self):
+        from unittest.mock import Mock
+        q = Mock()
+        def api(path, params=None, *, data=False):
+            if path == '/v2/clock':
+                return {'timestamp':'2026-12-07T18:00:00-05:00'}
+            if path == '/v2/calendar':
+                return [{'date':'2026-12-07'}]
+            if path.startswith('/v2/assets/'):
+                s = path.split('/')[-1]
+                return {'symbol':s,'status':'active','tradable':True,'fractionable':s!='HCMT'}
+            if path == '/v2/stocks/quotes/latest' and data:
+                return {'quotes':{s:{'t':'fixture'} for s in params['symbols'].split(',')}}
+            raise AssertionError(path)
+        q.api.side_effect = api
+        q.today_signal.side_effect = RuntimeError('Alpaca 403 /v2/stocks/TMF/bars')
+        lines = []
+        r = pp.data_preflight(q, lines.append)
+        self.assertEqual(r['checks']['SIGNAL']['http'],403)
+        self.assertEqual(r['checks']['ASSET_HCMT']['status'],'ok')
+        self.assertEqual(r['checks']['SIP_QUOTES']['status'],'ok')
+        self.assertFalse(r['all_pass'])
+        self.assertFalse(r['opening_validated'])
+        self.assertFalse(r['submissions_enabled'])
+        self.assertEqual(len(lines),1)
+        self.assertNotIn('/v2/stocks/TMF/bars',lines[0])
+        q.cycle.assert_not_called()
+        q.make_plan.assert_not_called()
