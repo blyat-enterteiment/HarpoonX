@@ -17,6 +17,24 @@ MARKET=ZoneInfo('America/New_York')
 
 class Block(ValueError): pass
 
+class StageFailure(RuntimeError):
+    def __init__(self, stage, cause):
+        self.stage = stage
+        self.kind = type(cause).__name__
+        import re
+        match = re.fullmatch(r'Alpaca (\d{3}) /[^\s?]+', str(cause))
+        self.http_status = int(match.group(1)) if match else None
+        super().__init__(stage)
+
+def checked(stage, fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except Block:
+        raise
+    except Exception as exc:
+        raise StageFailure(stage, exc) from None
+
+
 def payload(x): return json.dumps(x,sort_keys=True,separators=(',',':'))
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 
@@ -123,25 +141,25 @@ def save(db,day,preview):
 
 def cycle(quant, db, env=os.environ, emit=print):
     # Quant signal uses its existing GET-only data functions; the old order loop is never invoked.
-    clock=quant.api('/v2/clock')
+    clock=checked('CLOCK',quant.api,'/v2/clock')
     now=window(clock); day=str(now.date())
     old=db.execute('SELECT val,sha FROM opening WHERE day=?',(day,)).fetchone()
     if old:
         if digest(old[0])!=old[1]: raise Block('opening_record_changed')
         return 'preview_already_recorded'
     reader=paper_reader(env['APCA_API_KEY_ID'],env['APCA_API_SECRET_KEY'])
-    r=inspect_account(reader,env.get('KEY6030_PAPER_ACCOUNT_ID'))
+    r=checked('ACCOUNT',inspect_account,reader,env.get('KEY6030_PAPER_ACCOUNT_ID'))
     if r['binding']!='match' or r['status']!='reconciled': raise Block('account_not_flat_bound_active')
     anchor(db,r['account_fingerprint'])
-    (_,core,_),prev=quant.today_signal(now.date())
+    (_,core,_),prev=checked('SIGNAL',quant.today_signal,now.date())
     if prev>=now.date(): raise Block('signal_not_prior')
     dollars={x['symbol']:x['notional'] for x in quant.make_plan({},CAPITAL,core,True)}
-    assets={s:quant.api('/v2/assets/'+s) for s in dollars}
-    quotes=quant.api('/v2/stocks/quotes/latest',dict(symbols=','.join(dollars),feed='sip'),data=True)['quotes']
-    latest=window(quant.api('/v2/clock'))
+    assets={s:checked('ASSETS',quant.api,'/v2/assets/'+s) for s in dollars}
+    quotes=checked('QUOTES',quant.api,'/v2/stocks/quotes/latest',dict(symbols=','.join(dollars),feed='sip'),data=True)['quotes']
+    latest=window(checked('CLOCK',quant.api,'/v2/clock'))
     if latest.date()!=now.date(): raise Block('different_session')
-    obj=plan(dollars,quotes,assets,latest)
+    obj=checked('EXPOSURE',plan,dollars,quotes,assets,latest)
     obj.update(day=day,signal_day=str(prev),core=core,utc=latest.astimezone(timezone.utc).isoformat())
-    sha,fresh=save(db,day,obj)
+    sha,fresh=checked('JOURNAL',save,db,day,obj)
     if fresh: emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
     return 'preview_insufficient_display' if obj['capacity_shortfalls'] else 'preview_recorded'
