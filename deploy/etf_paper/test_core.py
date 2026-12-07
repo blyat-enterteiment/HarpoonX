@@ -71,6 +71,12 @@ from contextlib import closing
 import paper_preview as pp
 
 class DurablePreviewTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        env=patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('KEY6030_PREVIEW_ANCHOR',None)
     day='2026-12-07'
     def fixture(self):
         symbols=['TMV','TQQQ','SPXL','HIBL','HCMT']
