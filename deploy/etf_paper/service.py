@@ -54,6 +54,14 @@ def monitor():
             print("KEY6030_PREVIEW_JOURNAL "+preview.payload(
                 dict(anchor=key, resumed=not new, instance=os.getenv("RENDER_INSTANCE_ID"),
                      commit=os.getenv("RENDER_GIT_COMMIT"), submissions_enabled=False)),flush=True)
+            try:
+                # Do not delay the opening loop during the opening window.
+                from datetime import datetime
+                now = datetime.now(preview.MARKET)
+                if now.hour < 9 or now.hour >= 16 or (now.hour == 9 and now.minute < 20):
+                    preview.data_preflight(paper, emit=lambda x:print(x,flush=True))
+            except Exception as exc:
+                print("KEY6030_DATA_PREFLIGHT_FAILED "+type(exc).__name__,flush=True)
             while True:
                 try:
                     status(preview.cycle(paper,db,emit=lambda x:print(x,flush=True)))
