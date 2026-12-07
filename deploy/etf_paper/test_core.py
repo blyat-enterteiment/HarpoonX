@@ -151,3 +151,25 @@ class DurablePreviewTests(unittest.TestCase):
             self.assertTrue(lines[0].startswith('KEY6030_OPENING_PREVIEW'))
             q.cycle.assert_not_called()
             self.assertNotIn('/v2/orders',accesses)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_safe_stage_failure(self):
+        def fail():
+            raise RuntimeError("Alpaca 403 /v2/stocks/TMF/bars")
+        with self.assertRaises(pp.StageFailure) as cm:
+            pp.checked("SIGNAL", fail)
+        self.assertEqual((cm.exception.stage, cm.exception.kind, cm.exception.http_status),
+                         ("SIGNAL", "RuntimeError", 403))
+    def test_secret_not_in_error(self):
+        def fail():
+            raise RuntimeError("secret-fixture")
+        with self.assertRaises(pp.StageFailure) as cm:
+            pp.checked("ACCOUNT", fail)
+        self.assertNotIn("secret-fixture", str(cm.exception))
+        self.assertIsNone(cm.exception.http_status)
+    def test_block_unchanged(self):
+        def fail():
+            raise pp.Block("outside_regular_opening")
+        with self.assertRaisesRegex(pp.Block, "outside_regular_opening"):
+            pp.checked("CLOCK", fail)
