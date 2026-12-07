@@ -8,6 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from account_bootstrap import startup_receipt
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
@@ -50,7 +51,7 @@ def monitor():
                 status("account_blocked")
             else:
                 path=os.getenv("KEY6030_JOURNAL")
-                submit=os.getenv("KEY6030_SUBMIT_PAPER")=="1"
+                submit=False  # This bootstrap deployment is irrevocably preview-only.
                 if submit and (not path or not os.path.ismount(Path(path).parent)):
                     raise RuntimeError("Persistent mount required")
                 with sqlite3.connect(path or ":memory:") as db:
@@ -66,6 +67,7 @@ def run():
     print("KEY6030 host started",os.getenv("RENDER_GIT_COMMIT","local"),flush=True)
     def worker():
         try:
+            startup_receipt(emit=lambda line: print(line,flush=True))
             monitor()
         except Exception as exc:
             status("startup_failed_"+type(exc).__name__)
