@@ -59,6 +59,8 @@ def monitor():
                     status(preview.cycle(paper,db,emit=lambda x:print(x,flush=True)))
                 except preview.Block as exc:
                     status(str(exc))
+                except preview.StageFailure as exc:
+                    status(f"preview_failed_{exc.stage}_{exc.kind}_{exc.http_status or 'unknown'}")
                 except Exception as exc:
                     status("preview_failed_"+type(exc).__name__)
                 time.sleep(15)
