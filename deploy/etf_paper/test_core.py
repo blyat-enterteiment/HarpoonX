@@ -63,3 +63,85 @@ class AccountBootstrapTests(unittest.TestCase):
             opener.return_value.open.assert_not_called()
     def test_no_public_bootstrap_details_in_host_state(self):
         self.assertEqual(set(state),{"engine","limit","readiness","mode"})
+
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from contextlib import closing
+import paper_preview as pp
+
+class DurablePreviewTests(unittest.TestCase):
+    day='2026-12-07'
+    def fixture(self):
+        symbols=['TMV','TQQQ','SPXL','HIBL','HCMT']
+        vals=dict(zip(symbols,['11956.80']+['1494.60']*4))
+        quotes={s:dict(t='2026-12-07T09:30:00-05:00',ap='37.41',bp='37.23',c=['R'],**{'as':100}) for s in symbols}
+        assets={s:dict(symbol=s,status='active',tradable=True,fractionable=s!='HCMT') for s in symbols}
+        now=datetime.fromisoformat('2026-12-07T09:30:01-05:00')
+        return vals,quotes,assets,now
+    def test_five_leg_hcmt_and_cap(self):
+        r=pp.plan(*self.fixture())
+        self.assertEqual(len(r['legs']),5)
+        self.assertEqual(r['legs'][-1]['qty'],'39')
+        self.assertLessEqual(pp.D(r['exposure_bound']),pp.CAP)
+        self.assertIn('TMV',r['capacity_shortfalls'])
+        self.assertFalse(r['submissions_enabled'])
+    def test_stale_and_partial_basket_fail_closed(self):
+        vals,q,a,now=self.fixture()
+        q['HCMT']['t']='2026-12-06T21:06:26-05:00'
+        with self.assertRaisesRegex(pp.Block,'stale'):
+            pp.plan(vals,q,a,now)
+        del q['HCMT']
+        with self.assertRaisesRegex(pp.Block,'incomplete'):
+            pp.plan(vals,q,a,now)
+    def test_mount_anchor_and_restart(self):
+        with TemporaryDirectory() as t:
+            p=Path(t)
+            with self.assertRaisesRegex(pp.Block,'mount'):
+                pp.open_journal(p)
+            with closing(pp.open_journal(p,lambda _:True)) as db:
+                key,new=pp.anchor(db,'paper-acct-fixture')
+                self.assertTrue(new)
+                record=pp.plan(*self.fixture())
+                row,fresh=pp.save(db,self.day,record)
+                self.assertTrue(fresh)
+            with patch.dict('os.environ',{'KEY6030_PREVIEW_ANCHOR':key}):
+                with closing(pp.open_journal(p,lambda _:True)) as db:
+                    self.assertEqual(pp.anchor(db,'paper-acct-fixture'),(key,False))
+                    self.assertEqual(pp.save(db,self.day,{'other':'today'}),(row,False))
+                    with self.assertRaisesRegex(pp.Block,'mismatch'):
+                        pp.anchor(db,'other')
+                (p/'key6030-preview.sqlite').unlink()
+                with self.assertRaisesRegex(pp.Block,'missing'):
+                    pp.open_journal(p,lambda _:True)
+    def test_outside_window_no_market_data_or_broker_mutation(self):
+        from unittest.mock import Mock
+        quant=Mock()
+        quant.api.return_value={'timestamp':'2026-12-07T09:35:00-05:00','is_open':True}
+        with self.assertRaisesRegex(pp.Block,'outside'):
+            pp.cycle(quant,None)
+        quant.api.assert_called_once_with('/v2/clock')
+    def test_integrated_preview_persists_no_order_calls(self):
+        from unittest.mock import Mock
+        vals,qs,caps,_=self.fixture()
+        q=Mock()
+        accesses=[]
+        def get(path, params=None, *, data=False):
+            accesses.append(path)
+            if path=='/v2/clock': return {'timestamp':'2026-12-07T09:30:01-05:00','is_open':True}
+            if path.startswith('/v2/assets/'): return caps[path.split('/')[-1]]
+            if data and path=='/v2/stocks/quotes/latest': return {'quotes':qs}
+            raise AssertionError(path)
+        q.api.side_effect=get
+        q.today_signal.return_value=((None,'TMV',True),datetime.fromisoformat('2026-12-04').date())
+        q.make_plan.return_value=[dict(symbol=k,notional=v) for k,v in vals.items()]
+        with TemporaryDirectory() as t, closing(pp.open_journal(Path(t),lambda _:True)) as db, \
+             patch.object(pp,'inspect_account',return_value=dict(binding='match',status='reconciled',account_fingerprint='test')), \
+             patch.object(pp,'paper_reader',return_value=lambda *_: None):
+            lines=[]
+            self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},lines.append),'preview_insufficient_display')
+            self.assertEqual(pp.cycle(q,db,{}),'preview_already_recorded')
+            self.assertEqual(len(lines),1)
+            self.assertTrue(lines[0].startswith('KEY6030_OPENING_PREVIEW'))
+            q.cycle.assert_not_called()
+            self.assertNotIn('/v2/orders',accesses)

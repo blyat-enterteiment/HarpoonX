@@ -8,7 +8,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from account_bootstrap import startup_receipt
+from account_bootstrap import startup_receipt, inspect_account, paper_reader
+import paper_preview as preview
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
@@ -38,29 +39,31 @@ def monitor():
     except ImportError:
         subprocess.run([sys.executable,"-m","pip","install","pandas==2.2.3","numpy==2.3.5"],check=True)
     from quant.key6030 import paper
-    while True:
-        if not all(os.getenv(k) for k in ("APCA_API_KEY_ID","APCA_API_SECRET_KEY")):
-            status("paper_credentials_missing")
-            time.sleep(60)
-            continue
-        try:
-            account=paper.api("/v2/account")
-            if account["id"]!=os.getenv("KEY6030_PAPER_ACCOUNT_ID"):
-                status("paper_account_binding_required")
-            elif account["trading_blocked"] or account["account_blocked"]:
-                status("account_blocked")
-            else:
-                path=os.getenv("KEY6030_JOURNAL")
-                submit=False  # This bootstrap deployment is irrevocably preview-only.
-                if submit and (not path or not os.path.ismount(Path(path).parent)):
-                    raise RuntimeError("Persistent mount required")
-                with sqlite3.connect(path or ":memory:") as db:
-                    result=paper.cycle(db,submit)
-                state['mode']="paper" if submit else "preview"
-                status(result if isinstance(result,str) else "preview_ready")
-        except Exception as exc:
-            status("preflight_or_cycle_failed_"+type(exc).__name__)
-        time.sleep(2 if state["mode"]=="paper" and state["readiness"]!="outside opening window" else 30)
+    if not all(os.getenv(k) for k in ("APCA_API_KEY_ID","APCA_API_SECRET_KEY","KEY6030_PAPER_ACCOUNT_ID")):
+        status("paper_binding_or_credentials_missing")
+        return
+    reader=paper_reader(os.environ["APCA_API_KEY_ID"],os.environ["APCA_API_SECRET_KEY"])
+    receipt=inspect_account(reader,os.environ["KEY6030_PAPER_ACCOUNT_ID"])
+    if receipt["binding"]!="match" or receipt["status"]!="reconciled":
+        status("paper_account_checks_blocked")
+        return
+    try:
+        # Runtime-only mounted volume. This is the preview journal, not the order ledger.
+        with preview.closing(preview.open_journal()) as db:
+            key,new=preview.anchor(db,receipt["account_fingerprint"])
+            print("KEY6030_PREVIEW_JOURNAL "+preview.payload(
+                dict(anchor=key, resumed=not new, instance=os.getenv("RENDER_INSTANCE_ID"),
+                     commit=os.getenv("RENDER_GIT_COMMIT"), submissions_enabled=False)),flush=True)
+            while True:
+                try:
+                    status(preview.cycle(paper,db,emit=lambda x:print(x,flush=True)))
+                except preview.Block as exc:
+                    status(str(exc))
+                except Exception as exc:
+                    status("preview_failed_"+type(exc).__name__)
+                time.sleep(15)
+    except preview.Block as exc:
+        status(str(exc))
 
 
 def run():
