@@ -64,7 +64,7 @@ def plan(dollars,quotes,capabilities,now):
         ts=datetime.fromisoformat(q['t']).astimezone(MARKET)
         age=D(str((now-ts).total_seconds()))
         ask,bid,shown=map(decimal,(q['ap'],q['bp'],q['as']))
-        if ts.date()!=now.date() or (ts.hour,ts.minute)<(9,30) or age<0 or age>D(2) or not 0<bid<ask or shown<=0 or 'R' not in q['c']:
+        if ts.date()!=now.date() or (ts.hour,ts.minute)<(9,30) or age<0 or age>D(2) or not 0<bid<ask or shown<=0 or q.get('c') not in (['R'], ['R','R']):
             raise Block('stale_or_ineligible_quote')
         # Broker price increment from the observed ask; if ambiguous, decline rather than round up.
         tick=D('.01') if ask>=1 else D('.0001')
@@ -109,6 +109,7 @@ def open_journal(root=ROOT, mounted=os.path.ismount):
     with db:
         db.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, val TEXT NOT NULL)')
         db.execute('CREATE TABLE IF NOT EXISTS opening (day TEXT PRIMARY KEY,val TEXT NOT NULL,sha TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS opening_attempt (day TEXT NOT NULL, sha TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY(day,sha))')
     return db
 
 def anchor(db, account):
@@ -132,20 +133,40 @@ def save(db,day,preview):
     with db:
         db.execute('BEGIN IMMEDIATE')
         prior=db.execute('SELECT val,sha FROM opening WHERE day=?',(day,)).fetchone()
-        if prior:
-            if digest(prior[0])!=prior[1]: raise Block('opening_record_changed')
+        if prior and not legacy_shortfall(prior):
             return prior[1],False
-        db.execute('INSERT INTO opening VALUES(?,?,?)',(day,raw,sha))
-    assert db.execute('SELECT sha FROM opening WHERE day=?',(day,)).fetchone()==(sha,)
+        if legacy_shortfall((raw,sha)):
+            fresh = archive_attempt(db,day,raw,sha)
+            return sha,fresh
+        if prior:
+            # Preserve the old evidence and atomically replace only an unqualified preview.
+            archive_attempt(db,day,*prior)
+            db.execute('UPDATE opening SET val=?,sha=? WHERE day=?',(raw,sha,day))
+        else:
+            db.execute('INSERT INTO opening VALUES(?,?,?)',(day,raw,sha))
+        if db.execute('SELECT val,sha FROM opening WHERE day=?',(day,)).fetchone()!=(raw,sha):
+            raise Block('opening_readback_failed')
     return sha,True
+
+def legacy_shortfall(row):
+    raw,sha=row
+    if digest(raw)!=sha: raise Block('opening_record_changed')
+    v=json.loads(raw).get('capacity_shortfalls')
+    if type(v) is not list: raise Block('opening_record_schema')
+    return bool(v)
+
+def archive_attempt(db,day,raw,sha):
+    fresh=db.execute('INSERT INTO opening_attempt VALUES(?,?,?) ON CONFLICT(day,sha) DO NOTHING',(day,sha,raw)).rowcount==1
+    if db.execute('SELECT val FROM opening_attempt WHERE day=? AND sha=?',(day,sha)).fetchone()!=(raw,):
+        raise Block('attempt_readback_failed')
+    return fresh
 
 def cycle(quant, db, env=os.environ, emit=print):
     # Quant signal uses its existing GET-only data functions; the old order loop is never invoked.
     clock=checked('CLOCK',quant.api,'/v2/clock')
     now=window(clock); day=str(now.date())
     old=db.execute('SELECT val,sha FROM opening WHERE day=?',(day,)).fetchone()
-    if old:
-        if digest(old[0])!=old[1]: raise Block('opening_record_changed')
+    if old and not legacy_shortfall(old):
         return 'preview_already_recorded'
     reader=paper_reader(env['APCA_API_KEY_ID'],env['APCA_API_SECRET_KEY'])
     r=checked('ACCOUNT',inspect_account,reader,env.get('KEY6030_PAPER_ACCOUNT_ID'))
@@ -161,7 +182,8 @@ def cycle(quant, db, env=os.environ, emit=print):
     obj=checked('EXPOSURE',plan,dollars,quotes,assets,latest)
     obj.update(day=day,signal_day=str(prev),core=core,utc=latest.astimezone(timezone.utc).isoformat())
     sha,fresh=checked('JOURNAL',save,db,day,obj)
-    if fresh: emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
+    event='KEY6030_OPENING_ATTEMPT' if obj['capacity_shortfalls'] else 'KEY6030_OPENING_PREVIEW'
+    if fresh: emit(event+' '+payload({**obj,'sha':sha}))
     return 'preview_insufficient_display' if obj['capacity_shortfalls'] else 'preview_recorded'
 
 

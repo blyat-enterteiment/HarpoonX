@@ -109,6 +109,7 @@ class DurablePreviewTests(unittest.TestCase):
                 key,new=pp.anchor(db,'paper-acct-fixture')
                 self.assertTrue(new)
                 record=pp.plan(*self.fixture())
+                record['capacity_shortfalls']=[]
                 row,fresh=pp.save(db,self.day,record)
                 self.assertTrue(fresh)
             with patch.dict('os.environ',{'KEY6030_PREVIEW_ANCHOR':key}):
@@ -146,9 +147,19 @@ class DurablePreviewTests(unittest.TestCase):
              patch.object(pp,'paper_reader',return_value=lambda *_: None):
             lines=[]
             self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},lines.append),'preview_insufficient_display')
+            self.assertEqual(db.execute('SELECT count(*) FROM opening').fetchone(),(0,))
+            self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},lines.append),'preview_insufficient_display')
+            self.assertEqual(db.execute('SELECT count(*) FROM opening_attempt').fetchone(),(1,))
+            qs['TMV']['as']=1000
+            self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},lines.append),'preview_recorded')
             self.assertEqual(pp.cycle(q,db,{}),'preview_already_recorded')
-            self.assertEqual(len(lines),1)
-            self.assertTrue(lines[0].startswith('KEY6030_OPENING_PREVIEW'))
+            self.assertEqual(len(lines),2)
+            self.assertTrue(lines[0].startswith('KEY6030_OPENING_ATTEMPT'))
+            self.assertTrue(lines[1].startswith('KEY6030_OPENING_PREVIEW'))
+            receipt=json.loads(lines[1].split(' ',1)[1]); expected=receipt.pop('sha')
+            with closing(pp.open_journal(Path(t),lambda _:True)) as recovered:
+                self.assertEqual(recovered.execute('SELECT val,sha FROM opening WHERE day=?',(self.day,)).fetchone(),(pp.payload(receipt),expected))
+                self.assertEqual(pp.digest(pp.payload(receipt)),expected)
             q.cycle.assert_not_called()
             self.assertNotIn('/v2/orders',accesses)
 
@@ -204,3 +215,26 @@ class DataPreflightTests(unittest.TestCase):
         self.assertNotIn('/v2/stocks/TMF/bars',lines[0])
         q.cycle.assert_not_called()
         q.make_plan.assert_not_called()
+
+class QualifiedOpeningTests(unittest.TestCase):
+    fixture=DurablePreviewTests.fixture
+    day=DurablePreviewTests.day
+    def test_regular_on_both_sides(self):
+        vals,q,a,now=self.fixture()
+        for bad in (None,'R',['R','N'],['N','R'],['R','R','R'],[]):
+            q['HCMT']['c']=bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(pp.Block,'ineligible'):
+                pp.plan(vals,q,a,now)
+        q['HCMT']['c']=['R','R']
+        self.assertEqual(pp.plan(vals,q,a,now)['legs'][-1]['qty'],'39')
+
+    def test_legacy_failed_opening_preserved_on_promotion(self):
+        with TemporaryDirectory() as t, closing(pp.open_journal(Path(t),lambda _:True)) as db:
+            x=pp.plan(*self.fixture()); raw=pp.payload(x); sha=pp.digest(raw)
+            with db: db.execute('INSERT INTO opening VALUES(?,?,?)',(self.day,raw,sha))
+            x['capacity_shortfalls']=[]
+            qualified,_=pp.save(db,self.day,x)
+            self.assertNotEqual(sha,qualified)
+            self.assertEqual(db.execute('SELECT val,sha FROM opening_attempt').fetchone(),(raw,sha))
+            self.assertEqual(db.execute('SELECT sha FROM opening').fetchone(),(qualified,))
+            self.assertEqual(pp.save(db,self.day,x),(qualified,False))
