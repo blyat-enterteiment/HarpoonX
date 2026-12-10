@@ -204,3 +204,62 @@ class DataPreflightTests(unittest.TestCase):
         self.assertNotIn('/v2/stocks/TMF/bars',lines[0])
         q.cycle.assert_not_called()
         q.make_plan.assert_not_called()
+
+
+class BasicPolicyTests(unittest.TestCase):
+    def test_exact_calendar_expiry(self):
+        from datetime import date
+        for day,feed in [('2026-12-09','sip'),('2026-12-10','iex'),('2026-12-31','iex'),('2027-01-01','sip')]:
+            self.assertEqual(pp.quote_feed(date.fromisoformat(day)),feed)
+
+    def test_bilateral_spread_and_sizes(self):
+        q={'bp':'100','ap':'100.5','bs':10,'as':10}
+        pp.validate_basic_quotes({'TMF':q})
+        for changes in ({'ap':'0'},{'bs':0},{'as':0},{'bp':'101'},{'ap':'102'}):
+            with self.assertRaises(pp.Block):
+                pp.validate_basic_quotes({'TMF':dict(q,**changes)})
+
+    def test_basic_preflight_connectivity_not_opening(self):
+        from unittest.mock import Mock
+        q=Mock()
+        def get(path,params=None,*,data=False):
+            if path=='/v2/clock': return {'timestamp':'2026-12-11T18:00:00-05:00'}
+            if path=='/v2/calendar': return [{'date':'2026-12-11'}]
+            if path.startswith('/v2/assets/'):
+                s=path.split('/')[-1]; return {'symbol':s,'status':'active','tradable':True,'fractionable':s!='HCMT'}
+            if path=='/v2/stocks/quotes/latest' and data:
+                self.assertEqual(params['feed'],'iex')
+                return {'quotes':{s:{'t':'fixture'} for s in params['symbols'].split(',')}}
+            raise AssertionError(path)
+        q.api.side_effect=get
+        out=pp.data_preflight(q,lambda _:None)
+        self.assertTrue(out['all_pass'])
+        self.assertEqual(out['quote_feed'],'iex')
+        self.assertFalse(out['opening_validated'])
+        self.assertFalse(out['submissions_enabled'])
+        q.cycle.assert_not_called()
+
+    def test_basic_cycle_records_source_without_orders(self):
+        from unittest.mock import Mock
+        fixture=DurablePreviewTests().fixture()
+        vals,quotes,caps,_=fixture
+        quotes={s:dict(x,t='2026-12-11T09:30:00-05:00',bs=100) for s,x in quotes.items()}
+        q=Mock()
+        def get(path,params=None,*,data=False):
+            if path=='/v2/clock': return {'timestamp':'2026-12-11T09:30:01-05:00','is_open':True}
+            if path.startswith('/v2/assets/'): return caps[path.split('/')[-1]]
+            if path=='/v2/stocks/quotes/latest' and data:
+                self.assertEqual(params['feed'],'iex'); return {'quotes':quotes}
+            raise AssertionError(path)
+        q.api.side_effect=get
+        q.today_signal.return_value=((None,'TMV',True),datetime.fromisoformat('2026-12-10').date())
+        q.make_plan.return_value=[dict(symbol=k,notional=v) for k,v in vals.items()]
+        with TemporaryDirectory() as t, closing(pp.open_journal(Path(t),lambda _:True)) as db, patch.dict('os.environ',{},clear=True), patch.object(pp,'inspect_account',return_value=dict(binding='match',status='reconciled',account_fingerprint='test')), patch.object(pp,'paper_reader',return_value=lambda *_:None):
+            out=[]
+            self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},out.append),'preview_insufficient_display')
+            record=json.loads(out[0].partition(' ')[2])
+            self.assertEqual(record['quote_scope'],'IEX_only_not_NBBO')
+            self.assertFalse(record['execution_authorized'])
+            self.assertFalse(record['submissions_enabled'])
+            self.assertLessEqual(pp.D(record['exposure_bound']),pp.CAP)
+            q.cycle.assert_not_called()
