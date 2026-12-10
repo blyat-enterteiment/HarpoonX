@@ -254,7 +254,7 @@ class BasicPolicyTests(unittest.TestCase):
         q.api.side_effect=get
         q.today_signal.return_value=((None,'TMV',True),datetime.fromisoformat('2026-12-10').date())
         q.make_plan.return_value=[dict(symbol=k,notional=v) for k,v in vals.items()]
-        with TemporaryDirectory() as t, closing(pp.open_journal(Path(t),lambda _:True)) as db, patch.dict('os.environ',{},clear=True), patch.object(pp,'inspect_account',return_value=dict(binding='match',status='reconciled',account_fingerprint='test')), patch.object(pp,'paper_reader',return_value=lambda *_:None):
+        with patch.dict('os.environ',{},clear=True), TemporaryDirectory() as t, closing(pp.open_journal(Path(t),lambda _:True)) as db, patch.object(pp,'inspect_account',return_value=dict(binding='match',status='reconciled',account_fingerprint='test')), patch.object(pp,'paper_reader',return_value=lambda *_:None):
             out=[]
             self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},out.append),'preview_insufficient_display')
             record=json.loads(out[0].partition(' ')[2])
