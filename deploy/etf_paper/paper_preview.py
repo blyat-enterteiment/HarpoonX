@@ -1,7 +1,7 @@
 """Bounded KEY basket preview and durable audit, deliberately without a trading path."""
 import hashlib,json,os,sqlite3
 from contextlib import closing
-from datetime import datetime,timezone
+from datetime import date,datetime,timezone
 from decimal import Decimal as D,ROUND_DOWN
 from pathlib import Path
 from uuid import uuid4
@@ -49,6 +49,22 @@ def window(clock):
     if clock['is_open'] is not True or t.hour!=9 or not 30<=t.minute<35:
         raise Block('outside_regular_opening')
     return t
+
+BASIC_START = date(2026,12,10)
+BASIC_END = date(2026,12,31)
+BASIC_MAX_SPREAD = D('.01')
+
+def quote_feed(day):
+    # Explicit calendar policy; never auto-fallback or purchase a subscription.
+    return 'iex' if BASIC_START <= day <= BASIC_END else 'sip'
+
+def validate_basic_quotes(quotes):
+    for q in quotes.values():
+        bid,ask,bs,asize=map(decimal,(q['bp'],q['ap'],q['bs'],q['as']))
+        if not 0<bid<ask or bs<=0 or asize<=0:
+            raise Block('basic_quote_not_bilateral')
+        if (ask-bid)>BASIC_MAX_SPREAD*(ask+bid)/2:
+            raise Block('basic_spread_exceeds_1pct')
 
 def plan(dollars,quotes,capabilities,now):
     if len(dollars)!=5 or set(dollars)!=set(quotes) or set(dollars)!=set(capabilities) or 'HCMT' not in dollars:
@@ -155,11 +171,16 @@ def cycle(quant, db, env=os.environ, emit=print):
     if prev>=now.date(): raise Block('signal_not_prior')
     dollars={x['symbol']:x['notional'] for x in quant.make_plan({},CAPITAL,core,True)}
     assets={s:checked('ASSETS',quant.api,'/v2/assets/'+s) for s in dollars}
-    quotes=checked('QUOTES',quant.api,'/v2/stocks/quotes/latest',dict(symbols=','.join(dollars),feed='sip'),data=True)['quotes']
+    feed=quote_feed(now.date())
+    quotes=checked('QUOTES',quant.api,'/v2/stocks/quotes/latest',dict(symbols=','.join(dollars),feed=feed),data=True)['quotes']
+    if feed=='iex':
+        checked('BASIC_QUOTES',validate_basic_quotes,quotes)
     latest=window(checked('CLOCK',quant.api,'/v2/clock'))
     if latest.date()!=now.date(): raise Block('different_session')
     obj=checked('EXPOSURE',plan,dollars,quotes,assets,latest)
-    obj.update(day=day,signal_day=str(prev),core=core,utc=latest.astimezone(timezone.utc).isoformat())
+    obj.update(day=day,signal_day=str(prev),core=core,utc=latest.astimezone(timezone.utc).isoformat(),
+               quote_feed=feed, quote_scope='IEX_only_not_NBBO' if feed=='iex' else 'SIP',
+               signal_feed='sip', basic_expires=str(BASIC_END), execution_authorized=False)
     sha,fresh=checked('JOURNAL',save,db,day,obj)
     if fresh: emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
     return 'preview_insufficient_display' if obj['capacity_shortfalls'] else 'preview_recorded'
@@ -201,14 +222,19 @@ def data_preflight(quant, emit=print):
                 raise Block('unexpected_capability')
             return True
         probe('ASSET_'+symbol, lambda: checked('ASSETS', asset))
+    feed=quote_feed(day) if day is not None else None
     def quote_coverage():
-        q = quant.api('/v2/stocks/quotes/latest', {'symbols': ','.join(symbols), 'feed': 'sip'}, data=True)['quotes']
+        q = quant.api('/v2/stocks/quotes/latest', {'symbols': ','.join(symbols), 'feed': feed}, data=True)['quotes']
         if not all(s in q and q[s].get('t') for s in symbols):
             raise Block('incomplete_quote_coverage')
         return True
-    probe('SIP_QUOTES', lambda: checked('QUOTES', quote_coverage))
+    if feed:
+        probe(feed.upper()+'_QUOTES', lambda: checked('QUOTES', quote_coverage))
+    else:
+        results['QUOTE_FEED']={'status':'skipped'}
     obj = {'session': str(day) if day else None, 'checks': results,
            'all_pass': all(v['status']=='ok' for v in results.values()),
+           'quote_feed':feed, 'signal_feed':'sip', 'basic_expires':str(BASIC_END),
            'opening_validated': False, 'submissions_enabled': False}
     emit('KEY6030_DATA_PREFLIGHT '+payload(obj))
     return obj
