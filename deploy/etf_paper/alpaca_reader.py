@@ -1,0 +1,45 @@
+"""GET-only PAPER adapter. No order submission or automatic historical ingestion."""
+import json
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.parse import urlencode
+from uuid import UUID
+from funded_ledger import number
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs): return None
+
+class PaperReader:
+    def __init__(self,key,secret,account,opener=None):
+        if not key or not secret: raise ValueError('credentials required')
+        self.account=str(UUID(account))
+        self._headers={'APCA-API-KEY-ID':key,'APCA-API-SECRET-KEY':secret,'Accept':'application/json'}
+        self._opener=opener or build_opener(NoRedirect())
+    def _get(self,path,params=None):
+        if path not in ('/v2/account','/v2/positions','/v2/account/activities/FILL','/v2/orders'): raise ValueError('unsupported path')
+        req=Request('https://paper-api.alpaca.markets'+path+('?' + urlencode(params) if params else ''),headers=self._headers,method='GET')
+        with self._opener.open(req,timeout=15) as response: return json.load(response)
+    def _account(self):
+        a=self._get('/v2/account')
+        if str(UUID(a['id']))!=self.account or a['currency']!='USD': raise ValueError('account mismatch')
+        return a
+    def snapshot(self):
+        a=self._account(); rows=self._get('/v2/positions'); b=self._account()
+        if any(a[k]!=b[k] for k in ('cash','equity','portfolio_value')): raise ValueError('unstable snapshot')
+        positions={r['symbol']:number(r['qty']) for r in rows}
+        if len(positions)!=len(rows): raise ValueError('duplicate position')
+        cash=number(b['cash']); equity=number(b['equity'])
+        if abs(cash+sum(number(r['market_value']) for r in rows)-equity)>number('0.01'): raise ValueError('accounting mismatch')
+        return {'cash':cash,'equity':equity,'positions':positions}
+    def fills(self,after,until):
+        if not after or not until or after>=until: raise ValueError('bounded interval required')
+        self._account(); params={'after':after,'until':until,'direction':'asc','page_size':100}; seen=set(); out=[]
+        for _ in range(100):
+            rows=self._get('/v2/account/activities/FILL',params)
+            if not isinstance(rows,list) or len(rows)>100: raise ValueError('invalid page')
+            for r in rows:
+                if r['id'] in seen or r['activity_type']!='FILL': raise ValueError('invalid activity')
+                seen.add(r['id']); out.append(r)
+            if len(rows)<100:
+                self._account(); return out
+            params['page_token']=rows[-1]['id']
+        raise ValueError('pagination exhausted')
