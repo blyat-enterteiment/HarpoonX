@@ -11,6 +11,7 @@ from pathlib import Path
 from account_bootstrap import startup_receipt, inspect_account, paper_reader
 import paper_preview as preview
 from operational_acceptance import run_receipt
+from ops08_evidence import run_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
@@ -88,6 +89,7 @@ def run():
     threading.Thread(target=worker,daemon=True).start()
     # Independent bounded GET-only receipt; never delays or authorizes preview.
     threading.Thread(target=run_receipt, kwargs={"emit":lambda line: print(line,flush=True)},daemon=True).start()
+    threading.Thread(target=run_evidence, kwargs={"emit":lambda line: print(line,flush=True)},daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Health).serve_forever()
 
 
