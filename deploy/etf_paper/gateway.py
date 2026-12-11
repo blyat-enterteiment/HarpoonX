@@ -33,23 +33,110 @@ class Gateway:
         return db
     def _mac(self,domain,obj):
         return hmac.new(self._key,encode([domain,self._account,obj]).encode(),hashlib.sha256).hexdigest()
-    def reserve(self,strategy,oid,symbol,side,qty,limit,fee,marks):
+    def _reserve_locked(self, db, strategy, oid, symbol, side, qty, limit, fee, marks):
         if strategy not in ELIGIBLE: raise ValueError('strategy not eligible')
-        # Serialize halt check and reservation in the same transaction.
         qty,limit,fee=map(number,(qty,limit,fee)); marks={s:number(p) for s,p in marks.items()}
         if not oid or symbol not in ASSETS or side not in ('buy','sell') or qty<=0 or limit<=0 or fee<0 or symbol not in marks or (symbol=='HCMT' and qty!=qty.to_integral_value()): raise ValueError('invalid reservation')
+        if db.execute('SELECT 1 FROM gateway_halt').fetchone(): raise ValueError('halted')
         raw=encode([symbol,side,str(qty),str(limit),str(fee)])
+        old=db.execute('SELECT spec,status FROM reservations WHERE id=?',(oid,)).fetchone()
+        if old:
+            if old[0]!=raw: raise ValueError('conflicting reservation')
+            return old[1]
+        db.execute('INSERT INTO reservations VALUES(?,?,?,?,?)',(oid,raw,str(qty),str(fee),'open'))
+        cash,positions=self._book._state(db)
+        self._book._guard(db,cash,positions,marks)
+        return 'open'
+    def reserve(self,strategy,oid,symbol,side,qty,limit,fee,marks):
         with localcontext() as ctx,closing(self._connect()) as db,db:
-            ctx.prec=50; db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM gateway_halt').fetchone(): raise ValueError('halted')
-            old=db.execute('SELECT spec,status FROM reservations WHERE id=?',(oid,)).fetchone()
-            if old:
-                if old[0]!=raw: raise ValueError('conflicting reservation')
-                return old[1]
-            db.execute('INSERT INTO reservations VALUES(?,?,?,?,?)',(oid,raw,str(qty),str(fee),'open'))
-            cash,positions=self._book._state(db)
-            self._book._guard(db,cash,positions,marks)
-            return 'open'
+            ctx.prec=50
+            db.execute('BEGIN IMMEDIATE')
+            return self._reserve_locked(db,strategy,oid,symbol,side,qty,limit,fee,marks)
+    def _source(self, db, evidence_id: str):
+        row=db.execute('SELECT raw,mac FROM gateway_broker_evidence WHERE id=?',(evidence_id,)).fetchone()
+        if row is None:
+            return None
+        if not hmac.compare_digest(row[1],self._mac('source-stored-v1',[evidence_id,row[0]])):
+            raise ValueError('source integrity')
+        return json.loads(row[0])
+    def _append_source(self, db, evidence_id: str, obj: dict) -> None:
+        raw=encode(obj)
+        db.execute('INSERT INTO gateway_broker_evidence VALUES(?,?,?)',
+                   (evidence_id,raw,self._mac('source-stored-v1',[evidence_id,raw])))
+    def claim_submission(self, intent: dict, signature: str, marks: dict) -> bool:
+        """Atomically reserve cash and write the irreversible one-attempt claim."""
+        if not hmac.compare_digest(self._mac('submit-intent-v1',intent),signature):
+            raise ValueError('unauthenticated intent')
+        cid=intent['client_order_id']
+        expected=self._mac('client-order-v1',[intent['day'],intent['symbol'],intent['side']])
+        if cid!='hx-'+expected[:40] or intent['side']!='buy' or intent['type']!='limit' or intent['time_in_force']!='day' or intent['extended_hours'] is not False:
+            raise ValueError('invalid first-campaign intent')
+        eid='submit-intent:'+cid
+        with localcontext() as ctx,closing(self._connect()) as db,db:
+            ctx.prec=50
+            db.execute('BEGIN IMMEDIATE')
+            old=self._source(db,eid)
+            if old is not None:
+                if old!=intent: raise ValueError('conflicting submission intent')
+                return False
+            if db.execute('SELECT 1 FROM reservations WHERE id=?',(cid,)).fetchone():
+                raise ValueError('orphan reservation')
+            self._reserve_locked(db,'KEY6030',cid,intent['symbol'],intent['side'],intent['qty'],
+                                 intent['limit_price'],intent['fee_budget'],marks)
+            self._append_source(db,eid,intent)
+            return True
+    def bind_submission(self, order: dict, signature: str) -> str:
+        """Attach an authenticated broker UUID to the original reserved capital."""
+        if not hmac.compare_digest(self._mac('submit-bind-v1',order),signature):
+            raise ValueError('unauthenticated order binding')
+        cid=order['client_order_id']
+        oid=str(UUID(order['id']))
+        with closing(self._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            intent=self._source(db,'submit-intent:'+cid)
+            if intent is None:
+                raise ValueError('unknown submission intent')
+            if any(order.get(k)!=intent[k] for k in ('symbol','side','type','time_in_force','extended_hours')):
+                raise ValueError('order binding mismatch')
+            if number(order['qty'])!=number(intent['qty']) or number(order['limit_price'])!=number(intent['limit_price']):
+                raise ValueError('order binding amounts')
+            if order.get('replaced_by') or order.get('replaces') or order.get('order_class') not in (None,'','simple'):
+                raise ValueError('unsupported order binding')
+            binding={'client_order_id':cid,'order_id':oid,'intent_mac':self._mac('submit-intent-v1',intent)}
+            eid='submit-bound:'+cid
+            prior=self._source(db,eid)
+            if prior is not None:
+                if prior!=binding or not db.execute('SELECT 1 FROM reservations WHERE id=?',(oid,)).fetchone():
+                    raise ValueError('order binding conflict')
+                return oid
+            if db.execute('SELECT 1 FROM reservations WHERE id=?',(oid,)).fetchone():
+                raise ValueError('broker UUID already assigned')
+            row=db.execute('SELECT spec,remaining,fees,status FROM reservations WHERE id=?',(cid,)).fetchone()
+            if not row or row[3]!='open':
+                raise ValueError('missing open intent reservation')
+            spec=json.loads(row[0])
+            if spec[:2]!=[intent['symbol'],intent['side']] or any(number(a)!=number(b) for a,b in zip(spec[2:],(intent['qty'],intent['limit_price'],intent['fee_budget']))) or number(row[1])!=number(intent['qty']) or number(row[2])!=number(intent['fee_budget']):
+                raise ValueError('intent reservation mismatch')
+            db.execute('UPDATE reservations SET id=? WHERE id=?',(oid,cid))
+            self._append_source(db,eid,binding)
+            return oid
+    def submission_intents(self) -> list[tuple[dict, dict | None]]:
+        """Verify all durable claims and bindings; never treat absence as a retry permit."""
+        with closing(self._connect()) as db:
+            result=[]
+            for (eid,) in db.execute("SELECT id FROM gateway_broker_evidence WHERE id LIKE 'submit-intent:%' ORDER BY id"):
+                intent=self._source(db,eid)
+                if intent is None or eid!='submit-intent:'+intent['client_order_id']:
+                    raise ValueError('intent identity')
+                binding=self._source(db,'submit-bound:'+intent['client_order_id'])
+                if binding is not None:
+                    if binding['intent_mac']!=self._mac('submit-intent-v1',intent) or binding['client_order_id']!=intent['client_order_id']:
+                        raise ValueError('binding integrity')
+                rid=intent['client_order_id'] if binding is None else binding['order_id']
+                if not db.execute('SELECT 1 FROM reservations WHERE id=?',(rid,)).fetchone():
+                    raise ValueError('missing submission reservation')
+                result.append((intent,binding))
+            return result
     def ingest(self,event,signature,marks):
         if not hmac.compare_digest(self._mac('adapter-v1',event),signature): raise ValueError('unauthenticated receipt')
         eid,oid,s,side=(event[k] for k in ('id','order','symbol','side'))
