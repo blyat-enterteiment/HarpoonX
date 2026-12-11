@@ -143,7 +143,7 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
         reserved={r[0] for r in db.execute("SELECT id FROM reservations WHERE status='open'")}
     matched=ledger_cash==cash and ledger_pos==positions and set(after[3])==reserved
     if not matched: book.block('ledger_broker_mismatch')
-    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False,'account_fingerprint':g['account_fingerprint'],'strategy_cash':str(ledger_cash),'strategy_equity':str(strategy_equity),'positions':len(ledger_pos),'open_orders':len(after[3]),'gateway_guards_checked':True}
+    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False,'account_fingerprint':g['account_fingerprint'],'strategy_cash':str(ledger_cash),'strategy_equity':str(strategy_equity),'positions':len(ledger_pos),'open_orders':len(after[3])}
 
 
 class SyncGate:
@@ -186,6 +186,7 @@ def run_sync(env: Mapping[str,str] | None = None, on_result: Callable[[dict[str,
             book,g=open_bound(config)
             reader=PaperReader(config['APCA_API_KEY_ID'],config['APCA_API_SECRET_KEY'],config['KEY6030_PAPER_ACCOUNT_ID'])
             result=reconcile(reader,book,g,datetime.now(timezone.utc))
+            result['gateway_guards_checked']=True
         except Exception as exc:
             result={'status':'blocked','kind':type(exc).__name__}
         body=json.dumps(result,sort_keys=True)
