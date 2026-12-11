@@ -1,0 +1,49 @@
+name: GO-F1 OPS-12 isolated quality audit
+on:
+  push:
+    branches: [go-f1/ops12-qa]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    defaults:
+      run:
+        shell: bash
+        working-directory: deploy/etf_paper
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install isolated pinned audit tools
+        id: install
+        run: |
+          python3 -m venv /tmp/harpoonx-qa
+          /tmp/harpoonx-qa/bin/python -m pip install --disable-pip-version-check --no-input ruff==0.11.13 bandit==1.8.3 mypy==1.16.1
+          /tmp/harpoonx-qa/bin/ruff --version
+          /tmp/harpoonx-qa/bin/bandit --version
+          /tmp/harpoonx-qa/bin/mypy --version
+      - name: Core integrity and tests
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          python3 -m unittest -v test_core
+      - name: Ruff correctness and default lint inventory
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set +e
+          /tmp/harpoonx-qa/bin/ruff check --select E9,F63,F7,F82 .
+          critical=$?
+          /tmp/harpoonx-qa/bin/ruff check --statistics .
+          inventory=$?
+          printf 'Ruff correctness=%s default_inventory=%s\n' "$critical" "$inventory"
+          exit "$critical"
+      - name: Bandit security findings
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          /tmp/harpoonx-qa/bin/bandit -r -x 'test_*.py' .
+      - name: Mypy typed reconciliation boundary
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          /tmp/harpoonx-qa/bin/mypy --check-untyped-defs --follow-imports=silent alpaca_reader.py gateway.py broker_sync.py
