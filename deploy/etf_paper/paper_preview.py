@@ -242,7 +242,7 @@ def cycle(quant, db, env=os.environ, emit=print, funded_gate=None):
     sha,fresh,accepted=checked('JOURNAL',save_attempt,db,day,obj)
     if fresh:
         emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
-        if obj['operational_opening_pass']:
+        if proof is not None and obj['operational_opening_pass']:
             emit('KEY6030_OPS16_OPENING '+payload({'day':day,'sha':sha,'funded_sync_sha256':proof['sha256'],
                  'quote_feed':feed,'legs':len(obj['legs']),'exposure_bound':obj['exposure_bound'],
                  'status':'opening_preview_validated','execution_authorized':False,'submissions_enabled':False}))
