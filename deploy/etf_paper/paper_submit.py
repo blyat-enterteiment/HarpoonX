@@ -10,7 +10,7 @@ import stat
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from decimal import localcontext
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlencode
@@ -19,7 +19,7 @@ from urllib.request import Request
 import paper_preview as preview
 from account_bootstrap import digest as account_digest
 from alpaca_reader import PaperReader
-from funded_ledger import CAP, D, number
+from funded_ledger import ASSETS, CAP, D, number
 from gateway import Gateway
 from operational_acceptance import digest, require
 
@@ -57,6 +57,10 @@ def recover_submissions(reader: PaperReader, book: Gateway) -> int:
 
 def _post_once(reader: PaperReader, intent: Mapping[str, Any]) -> None:
     # Exact fixed PAPER endpoint, limit/day only; no redirects in PaperReader.
+    require(intent['symbol'] in ASSETS and intent['side']=='buy' and intent['type']=='limit'
+            and intent['time_in_force']=='day' and intent['extended_hours'] is False
+            and number(intent['qty'])>0 and number(intent['limit_price'])>0,
+            'invalid_transport_order')
     body = {k: intent[k] for k in ('symbol', 'qty', 'side', 'type', 'time_in_force',
                                     'limit_price', 'extended_hours', 'client_order_id')}
     req = Request('https://paper-api.alpaca.markets/v2/orders',
@@ -64,7 +68,7 @@ def _post_once(reader: PaperReader, intent: Mapping[str, Any]) -> None:
                   headers={**reader._headers, 'Content-Type': 'application/json'})
     with reader._opener.open(req, timeout=12) as response:
         # Never use the POST body as the authoritative broker identity.
-        response.read()
+        response.read(1)
 
 
 def _lookup_after_attempt(reader: PaperReader, book: Gateway, cid: str) -> dict[str, Any]:
@@ -73,9 +77,10 @@ def _lookup_after_attempt(reader: PaperReader, book: Gateway, cid: str) -> dict[
         if order is not None:
             oid = book.bind_submission(order, book._mac('submit-bind-v1', order))
             return {'status': 'broker_order_bound', 'order_id': oid, 'client_order_id': cid}
-    except Exception:
+    except Exception as exc:
         # Keep the committed reservation even for malformed/ambiguous responses.
-        pass
+        return {'status': 'submission_unresolved', 'client_order_id': cid,
+                'lookup_error_kind': type(exc).__name__, 'retry_post': False}
     return {'status': 'submission_unresolved', 'client_order_id': cid, 'retry_post': False}
 
 
@@ -86,12 +91,16 @@ def _claim_and_send(reader: PaperReader, book: Gateway, intent: dict[str, Any],
     if not book.claim_submission(intent, book._mac('submit-intent-v1', intent), marks):
         return _lookup_after_attempt(reader, book, cid)
     # A claim is durable before any I/O; no retries even on an ambiguous timeout.
+    attempt_status = 'not_sent_quote_expired'
     if time.monotonic() < deadline:
         try:
             _post_once(reader, intent)
+            attempt_status = 'post_response_received'
         except Exception:
-            pass
-    return _lookup_after_attempt(reader, book, cid)
+            attempt_status = 'post_outcome_ambiguous'
+    result = _lookup_after_attempt(reader, book, cid)
+    result['attempt_status'] = attempt_status
+    return result
 
 
 def _approved_preview(env: Mapping[str, str], root: Path, day: str) -> tuple[dict, str]:
@@ -104,8 +113,10 @@ def _approved_preview(env: Mapping[str, str], root: Path, day: str) -> tuple[dic
         row = db.execute('SELECT val,sha FROM opening_attempts WHERE day=? AND accepted=1',
                          (day,)).fetchone()
         anchor = db.execute("SELECT val FROM meta WHERE k='anchor'").fetchone()
-    require(row is not None and row[1] == sha and preview.digest(row[0]) == sha, 'preview_approval_mismatch')
-    require(anchor is not None, 'preview_anchor_missing')
+    if row is None or row[1] != sha or preview.digest(row[0]) != sha:
+        raise ValueError('preview_approval_mismatch')
+    if anchor is None:
+        raise ValueError('preview_anchor_missing')
     anchor_data = json.loads(anchor[0])
     account = env['KEY6030_PAPER_ACCOUNT_ID']
     require(anchor_data['account'] == account_digest('harpoonx-paper-id-v1', [account])
@@ -158,10 +169,10 @@ def submit_initial_leg(symbol: str, env: Mapping[str, str], root: Path = ROOT) -
                 and result['exposure_cap_pass'] is True and result['open_orders'] == 0,
                 'funded_sync_blocked')
         prior = book.submission_intents()
-        completed = {}
+        completed: dict[str, Decimal] = {}
         for intent, binding in prior:
-            require(intent['day'] == day and intent['preview_sha'] == sha and binding is not None,
-                    'prior_campaign_unresolved')
+            if intent['day'] != day or intent['preview_sha'] != sha or binding is None:
+                raise ValueError('prior_campaign_unresolved')
             row = reader.order(binding['order_id'])
             require(row['status'] == 'filled' and number(row['filled_qty']) == number(intent['qty']),
                     'prior_leg_not_fully_filled')
@@ -181,7 +192,7 @@ def submit_initial_leg(symbol: str, env: Mapping[str, str], root: Path = ROOT) -
         preview.validate_basic_quotes(quotes)
         dollars = {s: str(number(x['qty']) * number(x['limit'])) for s, x in legs.items()}
         preview.plan(dollars, quotes, assets, latest)
-        marks = {}
+        marks: dict[str, str] = {}
         remaining_cost = D(0)
         remaining_value = D(0)
         max_age = 0.0
