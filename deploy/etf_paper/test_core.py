@@ -405,6 +405,6 @@ def load_tests(loader, tests, pattern):
     import importlib
     for name in ('test_broker_ledger','test_funded_ledger','test_gateway',
                  'test_operational_acceptance','test_ops069','test_receipt_integrity',
-                 'test_reserved_ledger','test_broker_sync'):
+                 'test_reserved_ledger','test_broker_sync','test_paper_submit'):
         tests.addTests(loader.loadTestsFromModule(importlib.import_module(name)))
     return tests
