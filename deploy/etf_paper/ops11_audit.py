@@ -28,12 +28,16 @@ def verify_guards(db: sqlite3.Connection) -> int:
         name=f'immutable_source_{op}'
         expected[name]=f"CREATE TRIGGER {name} BEFORE {op} ON gateway_broker_evidence BEGIN SELECT RAISE(ABORT,'immutable source'); END"
     actual=dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"))
-    require(all(name in actual and normalize_sql(actual[name])==normalize_sql(sql) for name,sql in expected.items()),'guard_definition_mismatch')
+    require(set(actual)==set(expected) and all(normalize_sql(actual[name])==normalize_sql(sql) for name,sql in expected.items()),'guard_definition_mismatch')
     return len(expected)
 
 def audit(env, root=Path('/var/data')):
-    receipt=reconcile_flat(env,root)
+    require(root.is_dir() and root.resolve()==root and os.path.ismount(root),'mount_unavailable')
     path=root/'key6030-funded-gateway.sqlite'
+    require(path.is_file() and not path.is_symlink(),'bound_gateway_missing')
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+        verify_guards(db)
+    receipt=reconcile_flat(env,root)
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
         require(db.execute('PRAGMA integrity_check').fetchone()==('ok',),'integrity')
         guard_count=verify_guards(db)
