@@ -2,6 +2,8 @@
 import json
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode
+from urllib.error import HTTPError
+import re
 from uuid import UUID
 from funded_ledger import number
 
@@ -15,7 +17,7 @@ class PaperReader:
         self._headers={'APCA-API-KEY-ID':key,'APCA-API-SECRET-KEY':secret,'Accept':'application/json'}
         self._opener=opener or build_opener(NoRedirect())
     def _get(self,path,params=None):
-        allowed = ('/v2/account','/v2/positions','/v2/account/activities/FILL','/v2/account/activities','/v2/orders')
+        allowed = ('/v2/account','/v2/positions','/v2/account/activities/FILL','/v2/account/activities','/v2/orders','/v2/orders:by_client_order_id','/v2/clock')
         if path not in allowed:
             prefix = '/v2/orders/'
             if not path.startswith(prefix) or str(UUID(path[len(prefix):])) != path[len(prefix):]:
@@ -39,6 +41,22 @@ class PaperReader:
         self._account()
         row = self._get('/v2/orders/'+oid)
         if not isinstance(row,dict) or row.get('id') != oid: raise ValueError('order identity mismatch')
+        self._account()
+        return row
+    def order_by_client_id(self, cid: str) -> dict | None:
+        if not re.fullmatch(r'hx-[a-f0-9]{40}',cid):
+            raise ValueError('unsupported client order identity')
+        self._account()
+        try:
+            row=self._get('/v2/orders:by_client_order_id',{'client_order_id':cid})
+        except HTTPError as exc:
+            if exc.code!=404:
+                raise
+            self._account()
+            return None
+        if not isinstance(row,dict) or row.get('client_order_id')!=cid:
+            raise ValueError('client order identity mismatch')
+        UUID(row['id'])
         self._account()
         return row
     def fills(self,after,until):
