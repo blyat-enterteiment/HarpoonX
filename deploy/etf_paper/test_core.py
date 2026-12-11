@@ -92,6 +92,19 @@ class DurablePreviewTests(unittest.TestCase):
         self.assertLessEqual(pp.D(r['exposure_bound']),pp.CAP)
         self.assertIn('TMV',r['capacity_shortfalls'])
         self.assertFalse(r['submissions_enabled'])
+    def test_quote_timezone_and_two_sided_condition(self):
+        vals,quotes,assets,now=self.fixture()
+        quotes['HCMT']['t']='2026-12-07T09:30:00'
+        with self.assertRaisesRegex(pp.Block,'naive_quote'):
+            pp.plan(vals,quotes,assets,now)
+        quotes['HCMT']['t']='2026-12-07T09:30:00-05:00'
+        quotes['HCMT']['c']=['R','X']
+        with self.assertRaisesRegex(pp.Block,'stale_or_ineligible_quote'):
+            pp.plan(vals,quotes,assets,now)
+        quotes['HCMT']['c']=['R','R']
+        self.assertEqual(pp.plan(vals,quotes,assets,now)['legs'][-1]['displayed_units'],'shares')
+        with self.assertRaisesRegex(pp.Block,'naive_clock'):
+            pp.window({'timestamp':'2026-12-07T09:30:00','is_open':True})
     def test_stale_and_partial_basket_fail_closed(self):
         vals,q,a,now=self.fixture()
         q['HCMT']['t']='2026-12-06T21:06:26-05:00'
@@ -120,6 +133,26 @@ class DurablePreviewTests(unittest.TestCase):
                 (p/'key6030-preview.sqlite').unlink()
                 with self.assertRaisesRegex(pp.Block,'missing'):
                     pp.open_journal(p,lambda _:True)
+    def test_opening_attempt_readback_legacy_and_tamper(self):
+        with TemporaryDirectory() as t:
+            path=Path(t)
+            with closing(pp.open_journal(path,lambda _:True)) as db:
+                pp.anchor(db,'paper-acct-fixture')
+                legacy=pp.plan(*self.fixture())
+                legacy_sha,_=pp.save(db,self.day,legacy)
+                self.assertFalse(pp.accepted_attempt(db,self.day))
+                obj=dict(legacy,day=self.day,quotes_validated=True,
+                         display_capacity_pass=False,execution_authorized=False)
+                sha,fresh,accepted=pp.save_attempt(db,self.day,obj)
+                self.assertTrue(fresh)
+                self.assertFalse(accepted)
+            with closing(pp.open_journal(path,lambda _:True)) as db:
+                self.assertFalse(pp.accepted_attempt(db,self.day))
+                self.assertEqual(db.execute('SELECT sha FROM opening WHERE day=?',(self.day,)).fetchone(),(legacy_sha,))
+                with db:
+                    db.execute('UPDATE opening_attempts SET accepted=1 WHERE sha=?',(sha,))
+                with self.assertRaisesRegex(pp.Block,'opening_attempt_flag_mismatch'):
+                    pp.accepted_attempt(db,self.day)
     def test_outside_window_no_market_data_or_broker_mutation(self):
         from unittest.mock import Mock
         quant=Mock()
@@ -145,10 +178,24 @@ class DurablePreviewTests(unittest.TestCase):
              patch.object(pp,'inspect_account',return_value=dict(binding='match',status='reconciled',account_fingerprint='test')), \
              patch.object(pp,'paper_reader',return_value=lambda *_: None):
             lines=[]
-            self.assertEqual(pp.cycle(q,db,{'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'},lines.append),'preview_insufficient_display')
-            self.assertEqual(pp.cycle(q,db,{}),'preview_already_recorded')
+            env={'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y'}
+            self.assertEqual(pp.cycle(q,db,env,lines.append),'preview_insufficient_display')
+            self.assertEqual(pp.cycle(q,db,env,lines.append),'preview_insufficient_display')
             self.assertEqual(len(lines),1)
+            self.assertFalse(pp.accepted_attempt(db,self.day))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM opening_attempts').fetchone(),(1,))
             self.assertTrue(lines[0].startswith('KEY6030_OPENING_PREVIEW'))
+            self.assertFalse(json.loads(lines[0].partition(' ')[2])['display_capacity_pass'])
+            # A new observation with enough displayed shares may qualify, without
+            # overwriting the insufficient observation or enabling submission.
+            qs['TMV']['as']=1000
+            self.assertEqual(pp.cycle(q,db,env,lines.append),'preview_recorded')
+            self.assertEqual(pp.cycle(q,db,{}),'preview_already_recorded')
+            self.assertEqual(len(lines),2)
+            self.assertTrue(pp.accepted_attempt(db,self.day))
+            self.assertTrue(json.loads(lines[1].partition(' ')[2])['display_capacity_pass'])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM opening_attempts').fetchone(),(2,))
+            self.assertEqual(db.execute('SELECT SUM(accepted) FROM opening_attempts').fetchone(),(1,))
             q.cycle.assert_not_called()
             self.assertNotIn('/v2/orders',accesses)
 
@@ -215,7 +262,7 @@ class BasicPolicyTests(unittest.TestCase):
     def test_bilateral_spread_and_sizes(self):
         q={'bp':'100','ap':'100.5','bs':10,'as':10}
         pp.validate_basic_quotes({'TMF':q})
-        for changes in ({'ap':'0'},{'bs':0},{'as':0},{'bp':'101'},{'ap':'102'}):
+        for changes in ({'ap':'0'},{'bs':0},{'as':0},{'bs':'1.5'},{'as':'0.5'},{'bp':'101'},{'ap':'102'}):
             with self.assertRaises(pp.Block):
                 pp.validate_basic_quotes({'TMF':dict(q,**changes)})
 
