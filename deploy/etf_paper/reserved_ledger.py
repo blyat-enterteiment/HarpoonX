@@ -1,7 +1,7 @@
 """Reservation-enforced simulated execution; no broker connectivity."""
 from funded_ledger import FundedLedger, number, D, CAP, ASSETS, encode
 from contextlib import closing
-from decimal import localcontext
+from decimal import Decimal, localcontext
 import json
 import hashlib
 
@@ -15,7 +15,10 @@ class ReservedLedger(FundedLedger):
     def apply_fill(self, *args, **kwargs):
         raise ValueError('reservation required; use execute')
     def _pending(self, db, exclude=None):
-        cash=D(0); inventory={}; buys={}; fees=D(0)
+        cash=D(0)
+        inventory: dict[str, Decimal] = {}
+        buys: dict[str, Decimal] = {}
+        fees=D(0)
         for oid,raw,remaining,budget in db.execute("SELECT id,spec,remaining,fees FROM reservations WHERE status='open'"):
             if oid==exclude: continue
             s,side,_,limit,_=json.loads(raw); q=number(remaining); f=number(budget)
@@ -46,7 +49,8 @@ class ReservedLedger(FundedLedger):
                 if old[0]!=raw: raise ValueError('conflicting reservation')
                 return old[1]
             db.execute('INSERT INTO reservations VALUES(?,?,?,?,?)',(oid,raw,str(qty),str(fee_budget),'open'))
-            self._guard(db,*self._state(db),marks)
+            cash,positions=self._state(db)
+            self._guard(db,cash,positions,marks)
             return 'open'
     def cancel(self, oid):
         with closing(self.connect()) as db, db:
