@@ -19,6 +19,7 @@ from uuid import UUID
 from alpaca_reader import PaperReader
 from funded_ledger import ASSETS, CAP, encode, number
 from gateway import Gateway
+from ops11_audit import verify_guards
 from operational_acceptance import digest, open_orders, require, stamp, validate_fills
 
 D = Decimal
@@ -38,6 +39,7 @@ def open_bound(env: Mapping[str, str], root: Path = ROOT) -> tuple[Gateway, dict
     mac=hmac.new(key,encode(['genesis-v1',g['account_fingerprint'],sha]).encode(),hashlib.sha256).hexdigest()
     with closing(sqlite3.connect(target.as_uri()+'?mode=ro',uri=True)) as db:
         require(db.execute('SELECT sha,mac FROM gateway_genesis WHERE id=1').fetchone()==(sha,mac),'gateway_binding')
+        verify_guards(db)
     book=Gateway(target,g['account_fingerprint'],key)
     require(number(g['strategy_budget'])==D('20000') and number(g['excluded_cash_offset'])>=0 and number(g['broker_cash'])-number(g['excluded_cash_offset'])==D('20000'),'capital_binding')
     return book,g
