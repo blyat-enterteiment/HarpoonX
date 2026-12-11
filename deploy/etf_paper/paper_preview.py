@@ -45,7 +45,10 @@ def decimal(value):
     return x
 
 def window(clock):
-    t=datetime.fromisoformat(clock['timestamp']).astimezone(MARKET)
+    stamp=datetime.fromisoformat(clock['timestamp'])
+    if stamp.tzinfo is None:
+        raise Block('naive_clock')
+    t=stamp.astimezone(MARKET)
     if clock['is_open'] is not True or t.hour!=9 or not 30<=t.minute<35:
         raise Block('outside_regular_opening')
     return t
@@ -61,7 +64,7 @@ def quote_feed(day):
 def validate_basic_quotes(quotes):
     for q in quotes.values():
         bid,ask,bs,asize=map(decimal,(q['bp'],q['ap'],q['bs'],q['as']))
-        if not 0<bid<ask or bs<=0 or asize<=0:
+        if not 0<bid<ask or bs<=0 or asize<=0 or bs!=bs.to_integral_value() or asize!=asize.to_integral_value():
             raise Block('basic_quote_not_bilateral')
         if (ask-bid)>BASIC_MAX_SPREAD*(ask+bid)/2:
             raise Block('basic_spread_exceeds_1pct')
@@ -77,10 +80,13 @@ def plan(dollars,quotes,capabilities,now):
         fractionable=a.get('fractionable')
         if type(fractionable) is not bool or (symbol=='HCMT' and fractionable):
             raise Block('unexpected_capability')
-        ts=datetime.fromisoformat(q['t']).astimezone(MARKET)
+        stamp=datetime.fromisoformat(q['t'])
+        if stamp.tzinfo is None:
+            raise Block('naive_quote')
+        ts=stamp.astimezone(MARKET)
         age=D(str((now-ts).total_seconds()))
         ask,bid,shown=map(decimal,(q['ap'],q['bp'],q['as']))
-        if ts.date()!=now.date() or (ts.hour,ts.minute)<(9,30) or age<0 or age>D(2) or not 0<bid<ask or shown<=0 or 'R' not in q['c']:
+        if ts.date()!=now.date() or (ts.hour,ts.minute)<(9,30) or age<0 or age>D(2) or not 0<bid<ask or shown<=0 or q['c'] not in (['R'],['R','R']):
             raise Block('stale_or_ineligible_quote')
         # Broker price increment from the observed ask; if ambiguous, decline rather than round up.
         tick=D('.01') if ask>=1 else D('.0001')
@@ -106,7 +112,7 @@ def plan(dollars,quotes,capabilities,now):
     exposure,cash=bounds(rows)
     if exposure>CAP or any(qty<=0 for _,qty,*_ in rows): raise Block('cap_or_zero_leg')
     limited=[s for s,qty,ask,shown,*_ in rows if qty>shown]
-    return {'legs':[{'symbol':s,'qty':str(qty),'limit':str(ask),'displayed':str(shown),'quote_utc':t,'age_s':str(age)}
+    return {'legs':[{'symbol':s,'qty':str(qty),'limit':str(ask),'displayed':str(shown),'displayed_units':'shares','display_shortfall_shares':str(max(D(0),qty-shown)),'quote_utc':t,'age_s':str(age)}
                     for s,qty,ask,shown,t,age in rows],
             'capacity_shortfalls':limited,'exposure_bound':str(exposure),'cash_floor':str(cash),
             'capital':str(CAPITAL),'fee':str(FEE),'mark_buffer':str(MARK_BUFFER),
@@ -125,6 +131,8 @@ def open_journal(root=ROOT, mounted=os.path.ismount):
     with db:
         db.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, val TEXT NOT NULL)')
         db.execute('CREATE TABLE IF NOT EXISTS opening (day TEXT PRIMARY KEY,val TEXT NOT NULL,sha TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS opening_attempts (day TEXT NOT NULL,sha TEXT NOT NULL,val TEXT NOT NULL,accepted INTEGER NOT NULL CHECK(accepted IN (0,1)),PRIMARY KEY(day,sha))')
+        db.execute('CREATE UNIQUE INDEX IF NOT EXISTS opening_one_accepted ON opening_attempts(day) WHERE accepted=1')
     return db
 
 def anchor(db, account):
@@ -134,7 +142,7 @@ def anchor(db, account):
         expected=os.getenv('KEY6030_PREVIEW_ANCHOR')
         new=row is None
         if new:
-            if expected or db.execute('SELECT COUNT(*) FROM opening').fetchone()[0]: raise Block('anchor_missing')
+            if expected or db.execute('SELECT COUNT(*) FROM opening').fetchone()[0] or db.execute('SELECT COUNT(*) FROM opening_attempts').fetchone()[0]: raise Block('anchor_missing')
             raw=payload({'account':account,'epoch':uuid4().hex,'role':'preview_only'})
             db.execute("INSERT INTO meta VALUES('anchor',?)",(raw,))
         else: raw=row[0]
@@ -156,13 +164,50 @@ def save(db,day,preview):
         raise Block('opening_readback_failed')
     return sha,True
 
+def accepted_attempt(db,day):
+    """Validate every same-day record; never turn a capacity shortfall into readiness."""
+    accepted=False
+    old=db.execute('SELECT val,sha FROM opening WHERE day=?',(day,)).fetchone()
+    if old and digest(old[0])!=old[1]:
+        raise Block('opening_record_changed')
+    # Legacy records remain immutable and are not promoted to new-policy acceptance.
+    for raw,sha,flag in db.execute('SELECT val,sha,accepted FROM opening_attempts WHERE day=?',(day,)):
+        if digest(raw)!=sha:
+            raise Block('opening_attempt_changed')
+        obj=json.loads(raw)
+        eligible=(obj.get('day')==day and obj.get('quotes_validated') is True
+                  and obj.get('display_capacity_pass') is True
+                  and obj.get('capacity_shortfalls')==[]
+                  and obj.get('execution_authorized') is False
+                  and obj.get('submissions_enabled') is False)
+        if bool(flag)!=eligible:
+            raise Block('opening_attempt_flag_mismatch')
+        accepted=accepted or eligible
+    return accepted
+
+def save_attempt(db,day,obj):
+    raw=payload(obj)
+    sha=digest(raw)
+    accepted=int(obj['display_capacity_pass'])
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if accepted_attempt(db,day):
+            return sha,False,True
+        old=db.execute('SELECT val,accepted FROM opening_attempts WHERE day=? AND sha=?',(day,sha)).fetchone()
+        if old:
+            if old!=(raw,accepted):
+                raise Block('opening_attempt_changed')
+            return sha,False,bool(accepted)
+        db.execute('INSERT INTO opening_attempts VALUES(?,?,?,?)',(day,sha,raw,accepted))
+    if db.execute('SELECT val,accepted FROM opening_attempts WHERE day=? AND sha=?',(day,sha)).fetchone()!=(raw,accepted):
+        raise Block('opening_attempt_readback_failed')
+    return sha,True,bool(accepted)
+
 def cycle(quant, db, env=os.environ, emit=print):
     # Quant signal uses its existing GET-only data functions; the old order loop is never invoked.
     clock=checked('CLOCK',quant.api,'/v2/clock')
     now=window(clock); day=str(now.date())
-    old=db.execute('SELECT val,sha FROM opening WHERE day=?',(day,)).fetchone()
-    if old:
-        if digest(old[0])!=old[1]: raise Block('opening_record_changed')
+    if accepted_attempt(db,day):
         return 'preview_already_recorded'
     reader=paper_reader(env['APCA_API_KEY_ID'],env['APCA_API_SECRET_KEY'])
     r=checked('ACCOUNT',inspect_account,reader,env.get('KEY6030_PAPER_ACCOUNT_ID'))
@@ -181,10 +226,12 @@ def cycle(quant, db, env=os.environ, emit=print):
     obj=checked('EXPOSURE',plan,dollars,quotes,assets,latest)
     obj.update(day=day,signal_day=str(prev),core=core,utc=latest.astimezone(timezone.utc).isoformat(),
                quote_feed=feed, quote_scope='IEX_only_not_NBBO' if feed=='iex' else 'SIP',
-               signal_feed='sip', basic_expires=str(BASIC_END), execution_authorized=False)
-    sha,fresh=checked('JOURNAL',save,db,day,obj)
-    if fresh: emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
-    return 'preview_insufficient_display' if obj['capacity_shortfalls'] else 'preview_recorded'
+               signal_feed='sip', basic_expires=str(BASIC_END), execution_authorized=False,
+               quotes_validated=True, display_capacity_pass=not obj['capacity_shortfalls'])
+    sha,fresh,accepted=checked('JOURNAL',save_attempt,db,day,obj)
+    if fresh:
+        emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
+    return 'preview_recorded' if accepted else 'preview_insufficient_display'
 
 
 def data_preflight(quant, emit=print):
