@@ -1,4 +1,4 @@
-"""GET-only PAPER adapter. No order submission or automatic historical ingestion."""
+"""GET-only PAPER adapter. No order submission."""
 import json
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.parse import urlencode
@@ -15,7 +15,11 @@ class PaperReader:
         self._headers={'APCA-API-KEY-ID':key,'APCA-API-SECRET-KEY':secret,'Accept':'application/json'}
         self._opener=opener or build_opener(NoRedirect())
     def _get(self,path,params=None):
-        if path not in ('/v2/account','/v2/positions','/v2/account/activities/FILL','/v2/orders'): raise ValueError('unsupported path')
+        allowed = ('/v2/account','/v2/positions','/v2/account/activities/FILL','/v2/account/activities','/v2/orders')
+        if path not in allowed:
+            prefix = '/v2/orders/'
+            if not path.startswith(prefix) or str(UUID(path[len(prefix):])) != path[len(prefix):]:
+                raise ValueError('unsupported path')
         req=Request('https://paper-api.alpaca.markets'+path+('?' + urlencode(params) if params else ''),headers=self._headers,method='GET')
         with self._opener.open(req,timeout=15) as response: return json.load(response)
     def _account(self):
@@ -30,14 +34,25 @@ class PaperReader:
         cash=number(b['cash']); equity=number(b['equity'])
         if abs(cash+sum(number(r['market_value']) for r in rows)-equity)>number('0.01'): raise ValueError('accounting mismatch')
         return {'cash':cash,'equity':equity,'positions':positions}
+    def order(self, oid: str) -> dict:
+        oid = str(UUID(oid))
+        self._account()
+        row = self._get('/v2/orders/'+oid)
+        if not isinstance(row,dict) or row.get('id') != oid: raise ValueError('order identity mismatch')
+        self._account()
+        return row
     def fills(self,after,until):
+        return self._activities(after,until,True)
+    def activities(self, after: str, until: str) -> list[dict]:
+        return self._activities(after,until,False)
+    def _activities(self,after,until,fills_only):
         if not after or not until or after>=until: raise ValueError('bounded interval required')
         self._account(); params={'after':after,'until':until,'direction':'asc','page_size':100}; seen=set(); out=[]
         for _ in range(100):
-            rows=self._get('/v2/account/activities/FILL',params)
+            rows=self._get('/v2/account/activities/FILL' if fills_only else '/v2/account/activities',params)
             if not isinstance(rows,list) or len(rows)>100: raise ValueError('invalid page')
             for r in rows:
-                if r['id'] in seen or r['activity_type']!='FILL': raise ValueError('invalid activity')
+                if not isinstance(r.get('id'),str) or not r['id'] or r['id'] in seen or (fills_only and r['activity_type']!='FILL'): raise ValueError('invalid activity')
                 seen.add(r['id']); out.append(r)
             if len(rows)<100:
                 self._account(); return out
