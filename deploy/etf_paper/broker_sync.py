@@ -110,9 +110,22 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
         cash-=signed*p; positions[s]=positions.get(s,D(0))+signed
     positions={s:q for s,q in positions.items() if q}
     nontrade=len(activities)-len(fills)
+    # FEE is a nontrade cash movement; its order attribution is not guaranteed.
+    # Keep every authenticated source, report actual debits, never allocate an
+    # unidentified account-level charge to a KEY fill or invent a fee.
+    fee_rows=[r for r in activities if r['activity_type']=='FEE']
+    observed_fee_debits=D(0)
+    fee_amounts_valid=True
+    for row in fee_rows:
+        try:
+            net=number(row['net_amount'])
+            require(net<=0,'unexpected_fee_credit')
+            observed_fee_debits-=net
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            fee_amounts_valid=False
     if nontrade or cash!=after[0]-number(g['excluded_cash_offset']) or positions!=after[1]:
         book.block('unmodeled_activity_or_cash_inventory_mismatch')
-        return {'status':'blocked_accounting','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':nontrade,'ledger_reconciled':False,'fees_reconciled':False}
+        return {'status':'blocked_accounting','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':nontrade,'ledger_reconciled':False,'fees_reconciled':False,'observed_fee_count':len(fee_rows),'observed_fee_debits':str(observed_fee_debits) if fee_amounts_valid else None,'fee_attribution_pending':bool(fee_rows)}
     # Do not attribute unrelated PAPER activity to KEY. Preserve source evidence first.
     with closing(book._connect()) as db:
         known={r[0] for r in db.execute('SELECT id FROM reservations')}
@@ -147,7 +160,7 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
         reserved={r[0] for r in db.execute("SELECT id FROM reservations WHERE status='open'")}
     matched=ledger_cash==cash and ledger_pos==positions and set(after[3])==reserved
     if not matched: book.block('ledger_broker_mismatch')
-    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False,'account_fingerprint':g['account_fingerprint'],'strategy_cash':str(ledger_cash),'strategy_equity':str(strategy_equity),'positions':len(ledger_pos),'open_orders':len(after[3])}
+    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'observed_fee_count':0,'observed_fee_debits':'0','booked_fee_cash_reconciled_at_cutoff':bool(fills) and matched and not halted,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False,'account_fingerprint':g['account_fingerprint'],'strategy_cash':str(ledger_cash),'strategy_equity':str(strategy_equity),'positions':len(ledger_pos),'open_orders':len(after[3])}
 
 
 class SyncGate:
