@@ -1,5 +1,6 @@
 """Isolated PAPER gateway prototype. HMAC authenticates a trusted adapter, not Alpaca itself."""
 import hashlib,hmac,json
+from uuid import UUID
 from contextlib import closing
 from decimal import localcontext
 from reserved_ledger import ReservedLedger
@@ -15,9 +16,12 @@ class Gateway:
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS gateway_events (id TEXT PRIMARY KEY, raw TEXT, receipt TEXT, mac TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS gateway_halt (id INTEGER PRIMARY KEY, reason TEXT)')
-            for table in ('reservations','funded_state','gateway_events','gateway_halt'):
+            db.execute('CREATE TABLE IF NOT EXISTS gateway_broker_evidence (id TEXT PRIMARY KEY, raw TEXT NOT NULL, mac TEXT NOT NULL)')
+            for table in ('reservations','funded_state','gateway_events','gateway_halt','gateway_broker_evidence'):
                 for op in ('INSERT','UPDATE','DELETE'):
                     db.execute(f"CREATE TRIGGER IF NOT EXISTS gate_{table}_{op} BEFORE {op} ON {table} WHEN gateway_authorized()!=1 BEGIN SELECT RAISE(ABORT,'gateway required'); END")
+            for op in ('UPDATE','DELETE'):
+                db.execute(f"CREATE TRIGGER IF NOT EXISTS immutable_source_{op} BEFORE {op} ON gateway_broker_evidence BEGIN SELECT RAISE(ABORT,'immutable source'); END")
             for table in ('funded_fills','reserved_events'):
                 db.execute(f"CREATE TRIGGER IF NOT EXISTS deny_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'legacy route disabled'); END")
                 if db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]: raise ValueError('legacy migration required')
@@ -76,4 +80,61 @@ class Gateway:
             db.execute('UPDATE funded_state SET cash=?,positions=? WHERE id=1',(str(cash),encode({k:str(v) for k,v in pos.items()})))
             db.execute('INSERT INTO gateway_events VALUES(?,?,?,?)',(eid,raw,serialized,self._mac('journal-v1',[eid,raw,serialized])))
             return receipt
+    def remember_broker(self, evidence_id: str, raw: dict, signature: str) -> bool:
+        """Append authenticated source facts without a second accounting ledger."""
+        if not evidence_id or not hmac.compare_digest(self._mac('source-v1',[evidence_id,raw]),signature):
+            raise ValueError('unauthenticated source')
+        body=encode(raw)
+        mac=self._mac('source-stored-v1',[evidence_id,body])
+        with closing(self._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            old=db.execute('SELECT raw,mac FROM gateway_broker_evidence WHERE id=?',(evidence_id,)).fetchone()
+            if old:
+                if old!=(body,mac): raise ValueError('source conflict')
+                return False
+            db.execute('INSERT INTO gateway_broker_evidence VALUES(?,?,?)',(evidence_id,body,mac))
+            return True
+    def block(self, reason: str) -> None:
+        with closing(self._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('INSERT OR IGNORE INTO gateway_halt VALUES(1,?)',(encode([reason]),))
+    def confirm_cancel(self, order: dict, signature: str) -> str:
+        """Release only a terminal broker order with all fills already accounted for."""
+        if not hmac.compare_digest(self._mac('cancel-v1',order),signature): raise ValueError('unauthenticated cancellation')
+        oid=str(UUID(order['id']))
+        status=order['status']
+        if status not in ('canceled','expired') or order.get('replaced_by') or order.get('replaces'):
+            raise ValueError('nonterminal or replaced order')
+        if order.get('type')!='limit' or order.get('order_class') not in ('','simple',None):
+            raise ValueError('unsupported order class')
+        if not order.get('canceled_at' if status=='canceled' else 'expired_at'): raise ValueError('missing terminal timestamp')
+        qty,filled,limit=map(number,(order['qty'],order['filled_qty'],order['limit_price']))
+        if not 0<=filled<qty: raise ValueError('invalid canceled quantity')
+        evidence_id='terminal:'+oid
+        raw=encode(order); mac=self._mac('source-stored-v1',[evidence_id,raw])
+        with closing(self._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM gateway_halt').fetchone(): raise ValueError('halted')
+            row=db.execute('SELECT spec,remaining,status FROM reservations WHERE id=?',(oid,)).fetchone()
+            if not row: raise ValueError('unknown reservation')
+            spec=json.loads(row[0])
+            if spec[:2]!=[order['symbol'],order['side']] or number(spec[2])!=qty or number(spec[3])!=limit:
+                raise ValueError('order reservation mismatch')
+            prior=db.execute('SELECT raw,mac FROM gateway_broker_evidence WHERE id=?',(evidence_id,)).fetchone()
+            if prior:
+                if prior!=(raw,mac) or row[2]!='canceled': raise ValueError('terminal receipt conflict')
+                return 'canceled'
+            if row[2]!='open' or number(row[1])!=qty-filled: raise ValueError('unreconciled remaining quantity')
+            total=D(0)
+            for eid,body,receipt,stored in db.execute('SELECT id,raw,receipt,mac FROM gateway_events'):
+                if not hmac.compare_digest(stored,self._mac('journal-v1',[eid,body,receipt])): raise ValueError('journal integrity')
+                event=json.loads(body)
+                if event['order']==oid:
+                    if event['symbol']!=spec[0] or event['side']!=spec[1] or json.loads(receipt)['flags']:
+                        raise ValueError('unreconciled fill')
+                    total+=number(event['qty'])
+            if total!=filled: raise ValueError('missing partial fills')
+            db.execute("UPDATE reservations SET status='canceled',remaining='0',fees='0' WHERE id=?",(oid,))
+            db.execute('INSERT INTO gateway_broker_evidence VALUES(?,?,?)',(evidence_id,raw,mac))
+            return 'canceled'
     def snapshot(self,marks): return self._book.snapshot(marks)
