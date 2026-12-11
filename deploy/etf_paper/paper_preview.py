@@ -152,7 +152,8 @@ def save(db,day,preview):
             if digest(prior[0])!=prior[1]: raise Block('opening_record_changed')
             return prior[1],False
         db.execute('INSERT INTO opening VALUES(?,?,?)',(day,raw,sha))
-    assert db.execute('SELECT sha FROM opening WHERE day=?',(day,)).fetchone()==(sha,)
+    if db.execute('SELECT sha FROM opening WHERE day=?',(day,)).fetchone()!=(sha,):
+        raise Block('opening_readback_failed')
     return sha,True
 
 def cycle(quant, db, env=os.environ, emit=print):
