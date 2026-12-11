@@ -9,13 +9,12 @@ from pathlib import Path
 
 import pandas as pd
 from urllib import error, parse, request
+from .engine import BASKET, START, schedule
 
 
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-
-from .engine import BASKET, START, schedule
 
 PAPER = "https://paper-api.alpaca.markets"
 DATA = "https://data.alpaca.markets"
