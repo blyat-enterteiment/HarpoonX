@@ -1,0 +1,52 @@
+name: GO-F1 OPS-14 full operational audit
+on:
+  push:
+    branches: [go-f1/ops14-static-closure]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install isolated analysis tools and freeze observed runtime wheels
+        id: setup
+        run: |
+          python3 -m venv /tmp/harpoonx-audit
+          /tmp/harpoonx-audit/bin/python -m pip install --disable-pip-version-check --no-input ruff==0.11.13 bandit==1.8.3 mypy==1.16.1
+          mkdir /tmp/harpoonx-wheels
+          /tmp/harpoonx-audit/bin/python -m pip download --disable-pip-version-check --no-input --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest /tmp/harpoonx-wheels pandas==2.2.3 numpy==2.3.5 python-dateutil==4.0.0 pytz==2026.6 tzdata==2026.6
+          sha256sum /tmp/harpoonx-wheels/*.whl
+          /tmp/harpoonx-audit/bin/python -m pip install --no-index --find-links /tmp/harpoonx-wheels pandas==2.2.3 numpy==2.3.5 python-dateutil==4.0.0 pytz==2026.6 tzdata==2026.6
+          /tmp/harpoonx-audit/bin/python -m pip check
+      - name: All frozen checksums and operational tests
+        working-directory: deploy/etf_paper
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          /tmp/harpoonx-audit/bin/python -m unittest -v test_core
+      - name: Legacy transport isolation and KEY planner
+        run: /tmp/harpoonx-audit/bin/python -m unittest -v quant.key6030.test_paper
+      - name: Complete Ruff findings, including research inventory
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: deploy/etf_paper
+        run: |
+          set +e
+          /tmp/harpoonx-audit/bin/ruff check --select E9,F63,F7,F82 . ../../quant/key6030
+          critical=$?
+          /tmp/harpoonx-audit/bin/ruff check --output-format concise . ../../quant/key6030
+          full=$?
+          printf 'Ruff correctness=%s full=%s\n' "$critical" "$full"
+          exit "$critical"
+      - name: Full security inventory
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: deploy/etf_paper
+        run: /tmp/harpoonx-audit/bin/bandit -r -x 'test_*.py' . ../../quant/key6030
+      - name: Full operational type check
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: deploy/etf_paper
+        run: |
+          /tmp/harpoonx-audit/bin/mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports service.py account_bootstrap.py paper_preview.py alpaca_reader.py broker_ledger.py funded_ledger.py gateway.py operational_acceptance.py reserved_ledger.py ops08_evidence.py ops10_funded.py ops11_audit.py broker_sync.py ../../quant/key6030/paper.py ../../quant/key6030/engine.py
