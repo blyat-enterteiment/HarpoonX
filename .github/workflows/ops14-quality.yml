@@ -1,7 +1,7 @@
 name: GO-F1 OPS-14 full operational audit
 on:
   push:
-    branches: [go-f1/ops14-static-closure]
+    branches: [go-f1/ops14-static-closure, go-f1/ops17-protected-submit]
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,4 +49,4 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: deploy/etf_paper
         run: |
-          /tmp/harpoonx-audit/bin/mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports service.py account_bootstrap.py paper_preview.py alpaca_reader.py broker_ledger.py funded_ledger.py gateway.py operational_acceptance.py reserved_ledger.py ops08_evidence.py ops10_funded.py ops11_audit.py broker_sync.py ../../quant/key6030/paper.py ../../quant/key6030/engine.py
+          /tmp/harpoonx-audit/bin/mypy --check-untyped-defs --follow-imports=silent --ignore-missing-imports service.py account_bootstrap.py paper_preview.py alpaca_reader.py broker_ledger.py funded_ledger.py gateway.py operational_acceptance.py reserved_ledger.py ops08_evidence.py ops10_funded.py ops11_audit.py broker_sync.py paper_submit.py ../../quant/key6030/paper.py ../../quant/key6030/engine.py
