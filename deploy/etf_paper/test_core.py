@@ -263,3 +263,13 @@ class BasicPolicyTests(unittest.TestCase):
             self.assertFalse(record['submissions_enabled'])
             self.assertLessEqual(pp.D(record['exposure_bound']),pp.CAP)
             q.cycle.assert_not_called()
+
+
+# Render's existing test_core build gate also exercises the full funded core.
+def load_tests(loader, tests, pattern):
+    import importlib
+    for name in ('test_broker_ledger','test_funded_ledger','test_gateway',
+                 'test_operational_acceptance','test_ops069','test_receipt_integrity',
+                 'test_reserved_ledger','test_broker_sync'):
+        tests.addTests(loader.loadTestsFromModule(importlib.import_module(name)))
+    return tests
