@@ -265,6 +265,41 @@ class BasicPolicyTests(unittest.TestCase):
             q.cycle.assert_not_called()
 
 
+
+class RuntimeDependencyTests(unittest.TestCase):
+    def test_lock_matches_runtime_versions(self):
+        import service
+        lines=service.RUNTIME_LOCK.read_text().splitlines()
+        declared={}
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            package, hash_arg=line.split()
+            name, version=package.split("==")
+            self.assertRegex(hash_arg,r"^--hash=sha256:[a-f0-9]{64}$")
+            declared[name]=version
+        self.assertEqual(declared,service.RUNTIME_VERSIONS)
+
+    def test_dependency_installer_never_inherits_secrets(self):
+        import service
+        with patch.dict("os.environ", {"APCA_API_SECRET_KEY":"fixture-secret","APCA_API_KEY_ID":"fixture-key","PIP_INDEX_URL":"https://untrusted.invalid"}), patch.object(service,"runtime_dependencies_ready",side_effect=[False,True]), patch.object(service.subprocess,"run") as runner:
+            service.ensure_runtime_dependencies()
+        args=runner.call_args.args[0]
+        kwargs=runner.call_args.kwargs
+        self.assertIn("--require-hashes",args)
+        self.assertIn("--only-binary=:all:",args)
+        self.assertIn("--isolated",args)
+        self.assertEqual(set(kwargs["env"]),{"HOME","PATH","LANG","PIP_CONFIG_FILE"})
+        self.assertNotIn("fixture-secret",str(runner.call_args))
+        self.assertTrue(kwargs["check"])
+        self.assertEqual(kwargs["timeout"],180)
+
+    def test_dependency_mismatch_blocks(self):
+        import service
+        with patch.object(service,"runtime_dependencies_ready",return_value=False), patch.object(service.subprocess,"run"):
+            with self.assertRaisesRegex(RuntimeError,"runtime_dependency_lock_mismatch"):
+                service.ensure_runtime_dependencies()
+
 # Render's existing test_core build gate also exercises the full funded core.
 def load_tests(loader, tests, pattern):
     import importlib
