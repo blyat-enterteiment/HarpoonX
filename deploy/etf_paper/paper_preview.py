@@ -203,19 +203,26 @@ def save_attempt(db,day,obj):
         raise Block('opening_attempt_readback_failed')
     return sha,True,bool(accepted)
 
-def cycle(quant, db, env=os.environ, emit=print):
+def cycle(quant, db, env=os.environ, emit=print, funded_gate=None):
     # Quant signal uses its existing GET-only data functions; the old order loop is never invoked.
     clock=checked('CLOCK',quant.api,'/v2/clock')
     now=window(clock); day=str(now.date())
     if accepted_attempt(db,day):
         return 'preview_already_recorded'
+    if funded_gate is not None:
+        checked('FUNDED',funded_gate,env['KEY6030_PAPER_ACCOUNT_ID'])
     reader=paper_reader(env['APCA_API_KEY_ID'],env['APCA_API_SECRET_KEY'])
     r=checked('ACCOUNT',inspect_account,reader,env.get('KEY6030_PAPER_ACCOUNT_ID'))
     if r['binding']!='match' or r['status']!='reconciled': raise Block('account_not_flat_bound_active')
     anchor(db,r['account_fingerprint'])
     (_,core,_),prev=checked('SIGNAL',quant.today_signal,now.date())
     if prev>=now.date(): raise Block('signal_not_prior')
-    dollars={x['symbol']:x['notional'] for x in quant.make_plan({},CAPITAL,core,True)}
+    if core not in ('TMF','TMV'):
+        raise Block('invalid_core')
+    orders=quant.make_plan({},CAPITAL,core,True)
+    dollars={x['symbol']:x['notional'] for x in orders}
+    if len(orders)!=5 or set(dollars)!={core,'TQQQ','SPXL','HIBL','HCMT'}:
+        raise Block('unexpected_key_basket')
     assets={s:checked('ASSETS',quant.api,'/v2/assets/'+s) for s in dollars}
     feed=quote_feed(now.date())
     quotes=checked('QUOTES',quant.api,'/v2/stocks/quotes/latest',dict(symbols=','.join(dollars),feed=feed),data=True)['quotes']
@@ -224,13 +231,21 @@ def cycle(quant, db, env=os.environ, emit=print):
     latest=window(checked('CLOCK',quant.api,'/v2/clock'))
     if latest.date()!=now.date(): raise Block('different_session')
     obj=checked('EXPOSURE',plan,dollars,quotes,assets,latest)
+    proof=checked('FUNDED',funded_gate,env['KEY6030_PAPER_ACCOUNT_ID']) if funded_gate is not None else None
     obj.update(day=day,signal_day=str(prev),core=core,utc=latest.astimezone(timezone.utc).isoformat(),
                quote_feed=feed, quote_scope='IEX_only_not_NBBO' if feed=='iex' else 'SIP',
                signal_feed='sip', basic_expires=str(BASIC_END), execution_authorized=False,
-               quotes_validated=True, display_capacity_pass=not obj['capacity_shortfalls'])
+               quotes_validated=True, display_capacity_pass=not obj['capacity_shortfalls'],
+               funded_sync=proof, operational_opening_pass=bool(proof and not obj['capacity_shortfalls']),
+               quote_snapshot={symbol:{k:q[k] for k in ('t','bp','ap','as','c')}
+                               | ({'bs':q['bs']} if 'bs' in q else {}) for symbol,q in quotes.items()})
     sha,fresh,accepted=checked('JOURNAL',save_attempt,db,day,obj)
     if fresh:
         emit('KEY6030_OPENING_PREVIEW '+payload({**obj,'sha':sha}))
+        if obj['operational_opening_pass']:
+            emit('KEY6030_OPS16_OPENING '+payload({'day':day,'sha':sha,'funded_sync_sha256':proof['sha256'],
+                 'quote_feed':feed,'legs':len(obj['legs']),'exposure_bound':obj['exposure_bound'],
+                 'status':'opening_preview_validated','execution_authorized':False,'submissions_enabled':False}))
     return 'preview_recorded' if accepted else 'preview_insufficient_display'
 
 
