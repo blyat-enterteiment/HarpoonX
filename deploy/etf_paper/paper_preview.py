@@ -1,6 +1,6 @@
 """Bounded KEY basket preview and durable audit, deliberately without a trading path."""
 import hashlib,json,os,sqlite3
-from contextlib import closing
+from contextlib import closing as closing
 from datetime import date,datetime,timezone
 from decimal import Decimal as D,ROUND_DOWN
 from pathlib import Path
@@ -190,7 +190,7 @@ def cycle(quant, db, env=os.environ, emit=print):
 def data_preflight(quant, emit=print):
     """Read-only connectivity probe, not an opening plan or executable quote."""
     from datetime import timedelta
-    results = {}
+    results: dict[str, dict[str, object]] = {}
     def probe(name, fn):
         try:
             value = fn()
