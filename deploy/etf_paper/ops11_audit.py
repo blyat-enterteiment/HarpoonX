@@ -8,19 +8,38 @@ from datetime import datetime, timezone
 from ops10_funded import reconcile_flat
 from operational_acceptance import require
 
+def normalize_sql(sql: str) -> str:
+    # SQLite drops IF NOT EXISTS in stored trigger definitions.
+    return ' '.join(sql.split()).replace('CREATE TRIGGER IF NOT EXISTS ', 'CREATE TRIGGER ')
+
+def verify_guards(db: sqlite3.Connection) -> int:
+    expected: dict[str,str] = {}
+    for table in ('reservations','funded_state','gateway_events','gateway_halt','gateway_broker_evidence'):
+        for op in ('INSERT','UPDATE','DELETE'):
+            name=f'gate_{table}_{op}'
+            expected[name]=f"CREATE TRIGGER {name} BEFORE {op} ON {table} WHEN gateway_authorized()!=1 BEGIN SELECT RAISE(ABORT,'gateway required'); END"
+    for table in ('funded_fills','reserved_events'):
+        name=f'deny_{table}'
+        expected[name]=f"CREATE TRIGGER {name} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'legacy route disabled'); END"
+    for op in ('INSERT','UPDATE','DELETE'):
+        name=f'protect_genesis_{op}'
+        expected[name]=f"CREATE TRIGGER {name} BEFORE {op} ON gateway_genesis BEGIN SELECT RAISE(ABORT,'immutable genesis'); END"
+    for op in ('UPDATE','DELETE'):
+        name=f'immutable_source_{op}'
+        expected[name]=f"CREATE TRIGGER {name} BEFORE {op} ON gateway_broker_evidence BEGIN SELECT RAISE(ABORT,'immutable source'); END"
+    actual=dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"))
+    require(all(name in actual and normalize_sql(actual[name])==normalize_sql(sql) for name,sql in expected.items()),'guard_definition_mismatch')
+    return len(expected)
+
 def audit(env, root=Path('/var/data')):
     receipt=reconcile_flat(env,root)
     path=root/'key6030-funded-gateway.sqlite'
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
         require(db.execute('PRAGMA integrity_check').fetchone()==('ok',),'integrity')
-        triggers={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-        expected={f'gate_{t}_{op}' for t in ('reservations','funded_state','gateway_events','gateway_halt') for op in ('INSERT','UPDATE','DELETE')}
-        expected.update('deny_'+t for t in ('funded_fills','reserved_events'))
-        expected.update('protect_genesis_'+op for op in ('INSERT','UPDATE','DELETE'))
-        require(expected<=triggers,'missing_guard')
+        guard_count=verify_guards(db)
         require(db.execute('SELECT COUNT(*) FROM funded_state').fetchone()==(1,),'state_cardinality')
         require(db.execute('SELECT COUNT(*) FROM gateway_genesis').fetchone()==(1,),'genesis_cardinality')
-    return dict(receipt, status='closed_market_audit_pass', expected_triggers=len(expected), trigger_presence_verified=True, sqlite_integrity=True, submission_authority=False)
+    return dict(receipt, status='closed_market_audit_pass', expected_triggers=guard_count, trigger_presence_verified=True, trigger_definitions_verified=True, sqlite_integrity=True, submission_authority=False)
 
 def run_audit(env=None,emit=print):
     env=os.environ if env is None else env
