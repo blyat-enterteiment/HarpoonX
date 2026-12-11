@@ -119,6 +119,7 @@ class Gateway:
                 raise ValueError('intent reservation mismatch')
             db.execute('UPDATE reservations SET id=? WHERE id=?',(oid,cid))
             self._append_source(db,eid,binding)
+            self._append_source(db,'submit-receipt:'+cid,order)
             return oid
     def submission_intents(self) -> list[tuple[dict, dict | None]]:
         """Verify all durable claims and bindings; never treat absence as a retry permit."""
@@ -130,6 +131,9 @@ class Gateway:
                     raise ValueError('intent identity')
                 binding=self._source(db,'submit-bound:'+intent['client_order_id'])
                 if binding is not None:
+                    observed=self._source(db,'submit-receipt:'+intent['client_order_id'])
+                    if observed is None or observed.get('id')!=binding['order_id'] or observed.get('client_order_id')!=intent['client_order_id']:
+                        raise ValueError('binding receipt missing')
                     if binding['intent_mac']!=self._mac('submit-intent-v1',intent) or binding['client_order_id']!=intent['client_order_id']:
                         raise ValueError('binding integrity')
                 rid=intent['client_order_id'] if binding is None else binding['order_id']
