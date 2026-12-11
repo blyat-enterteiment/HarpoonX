@@ -123,9 +123,10 @@ class SyncTests(unittest.TestCase):
     def test_exposure_drift_blocks_even_without_new_fills(self):
         self.book.reserve('KEY6030',OID,'TMF','buy','800','20','0',{'TMF':'20'})
         fill=dict(FILL,qty='800',cum_qty='800',leaves_qty='0',type='fill')
-        first=self.reader([fill],cash='84000',positions=[{'symbol':'TMF','qty':'800','market_value':'16000'}])
+        order=dict(ORDER,status='filled',qty='800',filled_qty='800',canceled_at=None)
+        first=self.reader([fill],cash='84000',positions=[{'symbol':'TMF','qty':'800','market_value':'16000'}],order=order)
         self.assertEqual(reconcile(first,self.book,G,NOW)['strategy_exposure'],'0.8')
-        drift=self.reader([fill],cash='84000',positions=[{'symbol':'TMF','qty':'800','market_value':'40000'}])
+        drift=self.reader([fill],cash='84000',positions=[{'symbol':'TMF','qty':'800','market_value':'40000'}],order=order)
         r=reconcile(drift,self.book,G,NOW)
         self.assertEqual(r['status'],'blocked_exposure')
         self.assertFalse(r['exposure_cap_pass'])
