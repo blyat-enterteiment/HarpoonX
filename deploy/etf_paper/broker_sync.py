@@ -146,6 +146,7 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
 def run_sync(env: Mapping[str,str] | None = None) -> None:
     config=os.environ if env is None else env
     sequence=0
+    last=None
     while True:
         sequence+=1
         began=time.monotonic()
@@ -155,5 +156,9 @@ def run_sync(env: Mapping[str,str] | None = None) -> None:
             result=reconcile(reader,book,g,datetime.now(timezone.utc))
         except Exception as exc:
             result={'status':'blocked','kind':type(exc).__name__}
+        body=json.dumps(result,sort_keys=True)
+        if body!=last:
+            print('KEY6030_OPS12 '+json.dumps(dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False),sort_keys=True),flush=True)
+            last=body
         print('KEY6030_OPS13_HEARTBEAT '+json.dumps(dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False,sequence=sequence,utc=datetime.now(timezone.utc).isoformat(),duration_ms=round((time.monotonic()-began)*1000)),sort_keys=True),flush=True)
         time.sleep(60)
