@@ -20,7 +20,9 @@ class PaperReader:
         allowed = ('/v2/account','/v2/positions','/v2/account/activities/FILL','/v2/account/activities','/v2/orders','/v2/orders:by_client_order_id','/v2/clock')
         if path not in allowed:
             prefix = '/v2/orders/'
-            if not path.startswith(prefix) or str(UUID(path[len(prefix):])) != path[len(prefix):]:
+            if path in tuple('/v2/assets/'+s for s in ('TMF','TMV','TQQQ','SPXL','HIBL','HCMT')):
+                pass
+            elif not path.startswith(prefix) or str(UUID(path[len(prefix):])) != path[len(prefix):]:
                 raise ValueError('unsupported path')
         req=Request('https://paper-api.alpaca.markets'+path+('?' + urlencode(params) if params else ''),headers=self._headers,method='GET')
         with self._opener.open(req,timeout=15) as response: return json.load(response)
