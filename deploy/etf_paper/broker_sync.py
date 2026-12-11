@@ -17,7 +17,7 @@ from typing import Any, Mapping
 from uuid import UUID
 
 from alpaca_reader import PaperReader
-from funded_ledger import ASSETS, encode, number
+from funded_ledger import ASSETS, CAP, encode, number
 from gateway import Gateway
 from operational_acceptance import digest, open_orders, require, stamp, validate_fills
 
@@ -52,6 +52,7 @@ def read_state(reader: PaperReader) -> tuple[Decimal, dict[str, Decimal], dict[s
     for row in rows:
         s=row['symbol']; q=number(row['qty']); value=number(row['market_value'])
         require(s not in pos and s in ASSETS and q>0 and value>0,'invalid_inventory')
+        require(s!='HCMT' or q==q.to_integral_value(),'fractional_HCMT')
         pos[s]=q; marks[s]=value/q; gross+=value
     require(abs(cash+gross-equity)<=D('.01') and abs(number(b['portfolio_value'])-equity)<=D('.01'),'broker_accounting')
     return cash,pos,marks,orders
@@ -122,6 +123,12 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
     if halted or ledger_cash!=cash or ledger_pos!=positions or not set(after[3])<=reserved:
         book.block('ledger_broker_mismatch')
         return {'status':'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'ledger_reconciled':False,'fees_reconciled':False}
+    # Current funded exposure, independent of the broker's excluded cash.
+    # Current marks never certify historical exposure at execution time.
+    strategy_equity,gross=book._book._value(ledger_cash,ledger_pos,after[2])
+    if gross>CAP*strategy_equity:
+        book.block('current_strategy_exposure_cap')
+        return {'status':'blocked_exposure','new_source_receipts':new,'fill_count':len(fills),'ledger_reconciled':True,'fees_reconciled':False,'exposure_cap_pass':False,'historical_exposure_certified':False}
     # All fills and the aggregate book reconcile before a release.
     cancellations=0
     for order in terminal:
@@ -133,21 +140,20 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
         reserved={r[0] for r in db.execute("SELECT id FROM reservations WHERE status='open'")}
     matched=ledger_cash==cash and ledger_pos==positions and set(after[3])==reserved
     if not matched: book.block('ledger_broker_mismatch')
-    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'historical_exposure_certified':False}
+    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False}
 
 
 def run_sync(env: Mapping[str,str] | None = None) -> None:
     config=os.environ if env is None else env
-    last=None
+    sequence=0
     while True:
+        sequence+=1
+        began=time.monotonic()
         try:
             book,g=open_bound(config)
             reader=PaperReader(config['APCA_API_KEY_ID'],config['APCA_API_SECRET_KEY'],config['KEY6030_PAPER_ACCOUNT_ID'])
             result=reconcile(reader,book,g,datetime.now(timezone.utc))
         except Exception as exc:
             result={'status':'blocked','kind':type(exc).__name__}
-        body=json.dumps(result,sort_keys=True)
-        if body!=last:
-            print('KEY6030_OPS12 '+json.dumps(dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False),sort_keys=True),flush=True)
-            last=body
+        print('KEY6030_OPS13_HEARTBEAT '+json.dumps(dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False,sequence=sequence,utc=datetime.now(timezone.utc).isoformat(),duration_ms=round((time.monotonic()-began)*1000)),sort_keys=True),flush=True)
         time.sleep(60)
