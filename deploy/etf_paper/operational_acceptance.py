@@ -51,17 +51,19 @@ def open_orders(reader):
     raise Block('order_pagination_exhausted')
 
 def validate_fills(rows, start, end):
-    seen = set(); last = stamp(start); totals = {}
+    seen = set()
+    last = stamp(start)
+    totals: dict[str, tuple[str, str, Decimal]] = {}
     require(isinstance(rows,list),'fill_page')
     for row in rows:
         eid = row['id']; oid = str(UUID(row['order_id'])); t = stamp(row['transaction_time'])
         require(isinstance(eid,str) and bool(eid) and eid not in seen,'duplicate_fill')
         require(last<=t<=stamp(end),'fill_time')
         require(row['activity_type']=='FILL' and row['type'] in ('fill','partial_fill'),'fill_type')
-        q,p,c,l = map(amount,(row['qty'],row['price'],row['cum_qty'],row['leaves_qty']))
-        require(q>0 and p>0 and c>=q and l>=0,'fill_amounts')
+        q,p,c,leaves = map(amount,(row['qty'],row['price'],row['cum_qty'],row['leaves_qty']))
+        require(q>0 and p>0 and c>=q and leaves>=0,'fill_amounts')
         require(row['side'] in ('buy','sell'),'fill_side')
-        require(row['type']!='fill' or l==0,'fill_leaves')
+        require(row['type']!='fill' or leaves==0,'fill_leaves')
         prior = totals.get(oid)
         if prior:
             require(prior[0]==row['symbol'] and prior[1]==row['side'] and c==prior[2]+q,'fill_sequence')
