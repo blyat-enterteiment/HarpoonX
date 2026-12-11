@@ -46,8 +46,10 @@ def reconcile_flat(env, root=ROOT):
             require(row==(sha,mac),'gateway_genesis_mismatch')
         for op in ('INSERT','UPDATE','DELETE'):
             db.execute(f"CREATE TRIGGER IF NOT EXISTS protect_genesis_{op} BEFORE {op} ON gateway_genesis BEGIN SELECT RAISE(ABORT,'immutable genesis'); END")
-        for table in ('gateway_events','reservations','gateway_halt','funded_fills','reserved_events'):
-            require(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]==0,'nonempty_gateway')
+        for query in ('SELECT COUNT(*) FROM gateway_events','SELECT COUNT(*) FROM reservations',
+                      'SELECT COUNT(*) FROM gateway_halt','SELECT COUNT(*) FROM funded_fills',
+                      'SELECT COUNT(*) FROM reserved_events'):
+            require(db.execute(query).fetchone()[0]==0,'nonempty_gateway')
         cash,pos=book._book._state(db)
         require(cash==budget and not pos,'gateway_balance_mismatch')
     with closing(sqlite3.connect(target.as_uri()+'?mode=ro',uri=True)) as db:
