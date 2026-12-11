@@ -6,12 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from alpaca_reader import PaperReader
-from broker_sync import reconcile
+from broker_sync import reconcile, run_sync
 from gateway import Gateway
 from operational_acceptance import digest
+from ops11_audit import verify_guards
+import json
 
 ACCOUNT=str(UUID(int=23))
 OID=str(UUID(int=24))
@@ -118,4 +120,46 @@ class SyncTests(unittest.TestCase):
         r['price']='21'
         with self.assertRaisesRegex(ValueError,'conflict'): self.book.remember_broker(eid,r,self.book._mac('source-v1',[eid,r]))
 
+    def test_exposure_drift_blocks_even_without_new_fills(self):
+        self.book.reserve('KEY6030',OID,'TMF','buy','800','20','0',{'TMF':'20'})
+        fill=dict(FILL,qty='800',cum_qty='800',leaves_qty='0',type='fill')
+        first=self.reader([fill],cash='84000',positions=[{'symbol':'TMF','qty':'800','market_value':'16000'}])
+        self.assertEqual(reconcile(first,self.book,G,NOW)['strategy_exposure'],'0.8')
+        drift=self.reader([fill],cash='84000',positions=[{'symbol':'TMF','qty':'800','market_value':'40000'}])
+        r=reconcile(drift,self.book,G,NOW)
+        self.assertEqual(r['status'],'blocked_exposure')
+        self.assertFalse(r['exposure_cap_pass'])
+        with closing(self.book._connect()) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM gateway_events').fetchone(),(1,))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM gateway_halt').fetchone(),(1,))
+
+    def test_fractional_hcmt_snapshot_rejected(self):
+        reader=self.reader(cash='99990',positions=[{'symbol':'HCMT','qty':'0.5','market_value':'10'}])
+        with self.assertRaisesRegex(ValueError,'fractional_HCMT'):
+            reconcile(reader,self.book,G,NOW)
+
+    def test_guard_definitions_and_same_name_tamper(self):
+        with closing(self.book._connect()) as db,db:
+            db.execute('CREATE TABLE gateway_genesis (id INTEGER PRIMARY KEY, sha TEXT, mac TEXT)')
+            for op in ('INSERT','UPDATE','DELETE'):
+                db.execute(f"CREATE TRIGGER protect_genesis_{op} BEFORE {op} ON gateway_genesis BEGIN SELECT RAISE(ABORT,'immutable genesis'); END")
+            self.assertEqual(verify_guards(db),22)
+            db.execute('DROP TRIGGER immutable_source_DELETE')
+            db.execute('CREATE TRIGGER immutable_source_DELETE BEFORE DELETE ON gateway_broker_evidence BEGIN SELECT 1; END')
+            with self.assertRaisesRegex(ValueError,'guard_definition_mismatch'):
+                verify_guards(db)
+
+    def test_heartbeat_on_unchanged_success(self):
+        result={'status':'sync_reconciled','ledger_reconciled':True}
+        env={'APCA_API_KEY_ID':'fixture','APCA_API_SECRET_KEY':'fixture','KEY6030_PAPER_ACCOUNT_ID':ACCOUNT}
+        with patch('broker_sync.open_bound',return_value=(self.book,G)), patch('broker_sync.PaperReader'), patch('broker_sync.reconcile',return_value=result), patch('broker_sync.time.sleep',side_effect=[None,RuntimeError('stop test')]), patch('builtins.print') as out:
+            with self.assertRaisesRegex(RuntimeError,'stop test'):
+                run_sync(env)
+        lines=[c.args[0] for c in out.call_args_list]
+        pulses=[json.loads(l.split(' ',1)[1]) for l in lines if l.startswith('KEY6030_OPS13_HEARTBEAT ')]
+        self.assertEqual([r['sequence'] for r in pulses],[1,2])
+        self.assertTrue(all(r['ledger_reconciled'] and not r['submissions_enabled'] for r in pulses))
+        self.assertEqual(sum(l.startswith('KEY6030_OPS12 ') for l in lines),1)
+
 if __name__=='__main__': unittest.main()
+
