@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ops14-audit
+  cancel-in-progress: true
 jobs:
   audit:
     runs-on: ubuntu-24.04
@@ -13,15 +16,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Install isolated analysis tools and freeze observed runtime wheels
+      - name: Install isolated analysis tools and verify runtime wheel hashes
         id: setup
         run: |
           python3 -m venv /tmp/harpoonx-audit
           /tmp/harpoonx-audit/bin/python -m pip install --disable-pip-version-check --no-input ruff==0.11.13 bandit==1.8.3 mypy==1.16.1
-          mkdir /tmp/harpoonx-wheels
-          /tmp/harpoonx-audit/bin/python -m pip download --disable-pip-version-check --no-input --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest /tmp/harpoonx-wheels pandas==2.2.3 numpy==2.3.5 python-dateutil==4.0.0 pytz==2026.6 tzdata==2026.6
-          sha256sum /tmp/harpoonx-wheels/*.whl
-          /tmp/harpoonx-audit/bin/python -m pip install --no-index --find-links /tmp/harpoonx-wheels pandas==2.2.3 numpy==2.3.5 python-dateutil==4.0.0 pytz==2026.6 tzdata==2026.6
+          /tmp/harpoonx-audit/bin/python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r deploy/etf_paper/requirements-runtime.lock
           /tmp/harpoonx-audit/bin/python -m pip check
       - name: All frozen checksums and operational tests
         working-directory: deploy/etf_paper
