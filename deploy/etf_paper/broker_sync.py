@@ -20,6 +20,7 @@ from uuid import UUID
 from alpaca_reader import PaperReader
 from funded_ledger import ASSETS, CAP, encode, number
 from gateway import Gateway
+from paper_submit import recover_submissions, submission_lock
 from ops11_audit import verify_guards
 from operational_acceptance import digest, open_orders, require, stamp, validate_fills
 
@@ -62,7 +63,7 @@ def read_state(reader: PaperReader) -> tuple[Decimal, dict[str, Decimal], dict[s
 
 
 def reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: datetime) -> dict[str, Any]:
-    with localcontext() as ctx:
+    with submission_lock(book), localcontext() as ctx:
         ctx.prec=50
         return _reconcile(reader,book,g,now)
 
@@ -70,6 +71,9 @@ def reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: dat
 def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     require(now.tzinfo is not None,'naive_clock')
     require(digest(['paper-account',reader.account])==g['account_fingerprint'],'account_binding')
+    unresolved=recover_submissions(reader,book)
+    if unresolved:
+        return {'status':'submission_unresolved','unresolved_submissions':unresolved,'ledger_reconciled':False,'fees_reconciled':False,'execution_reconciled':False}
     start=g['fill_window_start']; end=now.astimezone(timezone.utc).isoformat().replace('+00:00','Z')
     before=read_state(reader)
     activities=reader.activities(start,end)
