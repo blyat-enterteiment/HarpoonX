@@ -14,11 +14,12 @@ import paper_preview as preview
 from operational_acceptance import run_receipt
 from ops08_evidence import run_evidence
 from ops11_audit import run_audit
-from broker_sync import run_sync
+from broker_sync import SyncGate, run_sync
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
 state = dict(engine="KEY6030", limit=0.90, readiness="starting", mode="preview")
+sync_gate = SyncGate(os.getenv("RENDER_GIT_COMMIT","local"))
 
 
 class Health(BaseHTTPRequestHandler):
@@ -91,7 +92,7 @@ def monitor():
                 print("KEY6030_DATA_PREFLIGHT_FAILED "+type(exc).__name__,flush=True)
             while True:
                 try:
-                    status(preview.cycle(paper,db,emit=lambda x:print(x,flush=True)))
+                    status(preview.cycle(paper,db,emit=lambda x:print(x,flush=True),funded_gate=sync_gate.require_flat))
                 except preview.Block as exc:
                     status(str(exc))
                 except preview.StageFailure as exc:
@@ -115,7 +116,7 @@ def run():
     # Independent bounded GET-only receipt; never delays or authorizes preview.
     threading.Thread(target=run_receipt, kwargs={"emit":lambda line: print(line,flush=True)},daemon=True).start()
     threading.Thread(target=run_audit, kwargs={"emit":lambda line: print(line,flush=True)},daemon=True).start()
-    threading.Thread(target=run_sync,daemon=True).start()
+    threading.Thread(target=run_sync,kwargs={"on_result":sync_gate.publish},daemon=True).start()
     threading.Thread(target=run_evidence, kwargs={"emit":lambda line: print(line,flush=True)},daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Health).serve_forever()
 
