@@ -82,6 +82,10 @@ class SyncTests(unittest.TestCase):
         reader=self.reader([FILL],[{'id':'fixture::fee','activity_type':'FEE','net_amount':'-1'}],cash='99939',positions=[{'symbol':'TMF','qty':'3','market_value':'60'}])
         r=reconcile(reader,self.book,G,NOW)
         self.assertEqual(r['status'],'blocked_accounting')
+        self.assertEqual(r['observed_fee_count'],1)
+        self.assertEqual(r['observed_fee_debits'],'1')
+        self.assertTrue(r['fee_attribution_pending'])
+        self.assertFalse(r['fees_reconciled'])
         with closing(self.book._connect()) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM gateway_broker_evidence').fetchone(),(2,))
             self.assertEqual(db.execute('SELECT status FROM reservations').fetchone(),('open',))
