@@ -24,7 +24,8 @@ class Gateway:
                 db.execute(f"CREATE TRIGGER IF NOT EXISTS immutable_source_{op} BEFORE {op} ON gateway_broker_evidence BEGIN SELECT RAISE(ABORT,'immutable source'); END")
             for table in ('funded_fills','reserved_events'):
                 db.execute(f"CREATE TRIGGER IF NOT EXISTS deny_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'legacy route disabled'); END")
-                if db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]: raise ValueError('legacy migration required')
+            if db.execute('SELECT COUNT(*) FROM funded_fills').fetchone()[0] or db.execute('SELECT COUNT(*) FROM reserved_events').fetchone()[0]:
+                raise ValueError('legacy migration required')
             if db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='broker_events'").fetchone(): raise ValueError('legacy broker migration required')
     def _connect(self):
         db=self._book.connect()
@@ -46,7 +47,8 @@ class Gateway:
                 if old[0]!=raw: raise ValueError('conflicting reservation')
                 return old[1]
             db.execute('INSERT INTO reservations VALUES(?,?,?,?,?)',(oid,raw,str(qty),str(fee),'open'))
-            self._book._guard(db,*self._book._state(db),marks)
+            cash,positions=self._book._state(db)
+            self._book._guard(db,cash,positions,marks)
             return 'open'
     def ingest(self,event,signature,marks):
         if not hmac.compare_digest(self._mac('adapter-v1',event),signature): raise ValueError('unauthenticated receipt')
