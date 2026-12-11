@@ -11,7 +11,7 @@ from uuid import UUID
 from unittest.mock import Mock, patch
 
 from alpaca_reader import PaperReader
-from broker_sync import open_bound, reconcile, run_sync
+from broker_sync import SyncGate, open_bound, reconcile, run_sync
 from gateway import Gateway
 from operational_acceptance import digest
 from ops11_audit import verify_guards
@@ -192,3 +192,45 @@ class SyncTests(unittest.TestCase):
 
 if __name__=='__main__': unittest.main()
 
+
+
+class OperationalGateTests(unittest.TestCase):
+    def setUp(self):
+        self.now=100.0
+        self.gate=SyncGate('commit-test',lambda:self.now)
+        self.good={'commit':'commit-test','account_fingerprint':digest(['paper-account',ACCOUNT]),
+                   'status':'sync_reconciled','ledger_reconciled':True,'exposure_cap_pass':True,
+                   'gateway_guards_checked':True,'mode':'read_only','submissions_enabled':False,
+                   'positions':0,'open_orders':0,'fill_count':0,'nontrade_count':0,
+                   'strategy_cash':'20000','strategy_equity':'20000','strategy_exposure':'0',
+                   'utc':'2026-12-10T22:00:00Z','sequence':1}
+
+    def test_missing_and_stale_funded_receipt(self):
+        with self.assertRaisesRegex(ValueError,'funded_sync_missing'):
+            self.gate.require_flat(ACCOUNT)
+        self.gate.publish(self.good,10)
+        self.assertEqual(self.gate.require_flat(ACCOUNT)['age_ms'],90000)
+        self.now=100.001
+        with self.assertRaisesRegex(ValueError,'funded_sync_stale'):
+            self.gate.require_flat(ACCOUNT)
+
+    def test_identity_commit_and_account_state_block(self):
+        for field,value in [('commit','other'),('account_fingerprint','other'),
+                            ('status','blocked_gateway'),('ledger_reconciled',False),
+                            ('exposure_cap_pass',False),('gateway_guards_checked',False),
+                            ('submissions_enabled',True),('positions',1),('open_orders',1),
+                            ('fill_count',1),('nontrade_count',1),('strategy_cash','19999'),
+                            ('strategy_exposure','0.001')]:
+            with self.subTest(field=field):
+                self.gate.publish(dict(self.good,**{field:value}),95)
+                with self.assertRaises(ValueError):
+                    self.gate.require_flat(ACCOUNT)
+
+    def test_receipt_bound_and_new_failure_revokes(self):
+        self.gate.publish(self.good,95)
+        proof=self.gate.require_flat(ACCOUNT)
+        self.assertEqual(proof['sha256'],digest(self.good))
+        self.assertTrue(proof['flat_funded_reconciled'])
+        self.gate.publish({'status':'blocked','commit':'commit-test'},99)
+        with self.assertRaises(ValueError):
+            self.gate.require_flat(ACCOUNT)
