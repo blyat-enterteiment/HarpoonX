@@ -1,5 +1,7 @@
 """Deterministic engineering tests; no broker transaction evidence."""
 import sqlite3
+import hashlib
+import hmac
 import unittest
 from contextlib import closing
 from datetime import datetime, timezone
@@ -9,7 +11,7 @@ from uuid import UUID
 from unittest.mock import Mock, patch
 
 from alpaca_reader import PaperReader
-from broker_sync import reconcile, run_sync
+from broker_sync import open_bound, reconcile, run_sync
 from gateway import Gateway
 from operational_acceptance import digest
 from ops11_audit import verify_guards
@@ -149,6 +151,32 @@ class SyncTests(unittest.TestCase):
             db.execute('CREATE TRIGGER immutable_source_DELETE BEFORE DELETE ON gateway_broker_evidence BEGIN SELECT 1; END')
             with self.assertRaisesRegex(ValueError,'guard_definition_mismatch'):
                 verify_guards(db)
+
+    def test_bound_sync_rejects_missing_guard_without_repair(self):
+        root=Path(self.tmp.name).resolve()
+        env={'APCA_API_SECRET_KEY':'fixture'}
+        g=dict(G,role='broker_genesis_evidence_only',broker_cash='100000')
+        sha=digest(g)
+        key=hmac.new(env['APCA_API_SECRET_KEY'].encode(),b'HarpoonX funded gateway v1',hashlib.sha256).digest()
+        source=root/'key6030-broker-genesis.sqlite'
+        target=root/'key6030-funded-gateway.sqlite'
+        with closing(sqlite3.connect(source)) as db,db:
+            db.execute('CREATE TABLE genesis (id INTEGER PRIMARY KEY, raw TEXT, sha TEXT)')
+            db.execute('INSERT INTO genesis VALUES (1,?,?)',(json.dumps(g),sha))
+        gateway=Gateway(target,g['account_fingerprint'],key,'20000')
+        with closing(gateway._connect()) as db,db:
+            db.execute('CREATE TABLE gateway_genesis (id INTEGER PRIMARY KEY, sha TEXT, mac TEXT)')
+            db.execute('INSERT INTO gateway_genesis VALUES (1,?,?)',(sha,gateway._mac('genesis-v1',sha)))
+            for op in ('INSERT','UPDATE','DELETE'):
+                db.execute(f"CREATE TRIGGER protect_genesis_{op} BEFORE {op} ON gateway_genesis BEGIN SELECT RAISE(ABORT,'immutable genesis'); END")
+        with patch('broker_sync.os.path.ismount',return_value=True):
+            self.assertEqual(open_bound(env,root)[1],g)
+            with closing(gateway._connect()) as db,db:
+                db.execute('DROP TRIGGER immutable_source_DELETE')
+            with self.assertRaisesRegex(ValueError,'guard_definition_mismatch'):
+                open_bound(env,root)
+        with closing(sqlite3.connect(target)) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='immutable_source_DELETE'").fetchone())
 
     def test_heartbeat_on_unchanged_success(self):
         result={'status':'sync_reconciled','ledger_reconciled':True}
