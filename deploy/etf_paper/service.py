@@ -1,13 +1,14 @@
 """KEY 60/30 Paper host. Publish only engine identity and readiness."""
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from importlib import metadata
+from tempfile import TemporaryDirectory
 from account_bootstrap import startup_receipt, inspect_account, paper_reader
 import paper_preview as preview
 from operational_acceptance import run_receipt
@@ -37,11 +38,33 @@ def status(value):
         print("KEY6030",value,flush=True)
 
 
-def monitor():
+RUNTIME_VERSIONS = {"pandas":"2.2.3","numpy":"2.3.5","python-dateutil":"4.0.0",
+                    "pytz":"2026.6","tzdata":"2026.6"}
+RUNTIME_LOCK = Path(__file__).resolve().with_name("requirements-runtime.lock")
+
+def runtime_dependencies_ready() -> bool:
     try:
-        import pandas
-    except ImportError:
-        subprocess.run([sys.executable,"-m","pip","install","pandas==2.2.3","numpy==2.3.5"],check=True)
+        return all(metadata.version(name)==expected for name,expected in RUNTIME_VERSIONS.items())
+    except metadata.PackageNotFoundError:
+        return False
+
+def ensure_runtime_dependencies() -> None:
+    if runtime_dependencies_ready():
+        return
+    # Current Render build command cannot be edited by the connector. The fallback
+    # therefore uses only binary, hash-locked wheels and no inherited API credentials.
+    with TemporaryDirectory(prefix="harpoonx-pip-") as home:
+        clean_env={"HOME":home,"PATH":os.defpath,"LANG":"C.UTF-8","PIP_CONFIG_FILE":os.devnull}
+        subprocess.run([sys.executable,"-I","-m","pip","--isolated","install",
+                        "--disable-pip-version-check","--no-input","--no-cache-dir",
+                        "--index-url","https://pypi.org/simple","--only-binary=:all:",
+                        "--require-hashes","-r",str(RUNTIME_LOCK)],
+                       env=clean_env,check=True,timeout=180)
+    if not runtime_dependencies_ready():
+        raise RuntimeError("runtime_dependency_lock_mismatch")
+
+def monitor():
+    ensure_runtime_dependencies()
     from quant.key6030 import paper
     if not all(os.getenv(k) for k in ("APCA_API_KEY_ID","APCA_API_SECRET_KEY","KEY6030_PAPER_ACCOUNT_ID")):
         status("paper_binding_or_credentials_missing")
