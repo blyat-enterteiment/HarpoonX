@@ -185,10 +185,10 @@ class SyncTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'stop test'):
                 run_sync(env)
         lines=[c.args[0] for c in out.call_args_list]
-        pulses=[json.loads(l.split(' ',1)[1]) for l in lines if l.startswith('KEY6030_OPS13_HEARTBEAT ')]
+        pulses=[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('KEY6030_OPS13_HEARTBEAT ')]
         self.assertEqual([r['sequence'] for r in pulses],[1,2])
         self.assertTrue(all(r['ledger_reconciled'] and not r['submissions_enabled'] for r in pulses))
-        self.assertEqual(sum(l.startswith('KEY6030_OPS12 ') for l in lines),1)
+        self.assertEqual(sum(line.startswith('KEY6030_OPS12 ') for line in lines),1)
 
 if __name__=='__main__': unittest.main()
 
