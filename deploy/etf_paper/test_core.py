@@ -1,3 +1,12 @@
+import json
+from unittest.mock import patch
+from uuid import UUID
+import account_bootstrap as boot
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from contextlib import closing
+import paper_preview as pp
 import py_compile
 import unittest
 from service import ROOT,state
@@ -8,10 +17,6 @@ class HostTest(unittest.TestCase):
         for filename in ["engine.py","paper.py"]:
             py_compile.compile(str(ROOT/"quant"/"key6030"/filename),doraise=True)
 
-import json
-from unittest.mock import patch
-from uuid import UUID
-import account_bootstrap as boot
 
 class AccountBootstrapTests(unittest.TestCase):
     def fixture(self):
@@ -64,11 +69,6 @@ class AccountBootstrapTests(unittest.TestCase):
     def test_no_public_bootstrap_details_in_host_state(self):
         self.assertEqual(set(state),{"engine","limit","readiness","mode"})
 
-from datetime import datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from contextlib import closing
-import paper_preview as pp
 
 class DurablePreviewTests(unittest.TestCase):
     def setUp(self):
