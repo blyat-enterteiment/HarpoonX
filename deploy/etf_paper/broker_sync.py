@@ -13,7 +13,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
+from threading import Lock
 from uuid import UUID
 
 from alpaca_reader import PaperReader
@@ -142,10 +143,39 @@ def _reconcile(reader: PaperReader, book: Gateway, g: Mapping[str, Any], now: da
         reserved={r[0] for r in db.execute("SELECT id FROM reservations WHERE status='open'")}
     matched=ledger_cash==cash and ledger_pos==positions and set(after[3])==reserved
     if not matched: book.block('ledger_broker_mismatch')
-    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False}
+    return {'status':'sync_reconciled' if matched and not halted else 'blocked_gateway','new_source_receipts':new,'fill_count':len(fills),'nontrade_count':0,'confirmed_cancellations':cancellations,'ledger_reconciled':matched and not halted,'execution_reconciled':bool(fills) and matched and not halted,'fees_reconciled':False,'no_booked_fee_observed':True,'exposure_cap_pass':True,'strategy_exposure':str(gross/strategy_equity),'historical_exposure_certified':False,'account_fingerprint':g['account_fingerprint'],'strategy_cash':str(ledger_cash),'strategy_equity':str(strategy_equity),'positions':len(ledger_pos),'open_orders':len(after[3]),'gateway_guards_checked':True}
 
 
-def run_sync(env: Mapping[str,str] | None = None) -> None:
+class SyncGate:
+    """Process-local receipt handoff, not a second ledger or order authority."""
+    def __init__(self, commit: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self.commit=commit
+        self.clock=clock
+        self.lock=Lock()
+        self.latest: tuple[dict[str, Any], float] | None=None
+
+    def publish(self, receipt: dict[str, Any], began: float) -> None:
+        with self.lock:
+            self.latest=(dict(receipt),began)
+
+    def require_flat(self, account: str) -> dict[str, Any]:
+        with self.lock:
+            record=self.latest
+        require(record is not None,'funded_sync_missing')
+        if record is None:
+            raise ValueError('funded_sync_missing')
+        receipt,began=record
+        age=self.clock()-began
+        require(0<=age<=90,'funded_sync_stale')
+        require(receipt.get('commit')==self.commit,'funded_sync_commit')
+        require(receipt.get('account_fingerprint')==digest(['paper-account',str(UUID(account))]),'funded_sync_account')
+        require(receipt.get('status')=='sync_reconciled' and receipt.get('ledger_reconciled') is True and receipt.get('exposure_cap_pass') is True and receipt.get('gateway_guards_checked') is True,'funded_sync_blocked')
+        require(receipt.get('mode')=='read_only' and receipt.get('submissions_enabled') is False,'funded_sync_mode')
+        require(all(type(receipt.get(k)) is int and receipt[k]==0 for k in ('positions','open_orders','fill_count','nontrade_count')),'funded_sync_nonflat')
+        require(number(receipt['strategy_cash'])==number(receipt['strategy_equity'])==D('20000') and number(receipt['strategy_exposure'])==0,'funded_sync_capital')
+        return {'sha256':digest(receipt),'utc':receipt['utc'],'sequence':receipt['sequence'],'commit':self.commit,'age_ms':round(age*1000),'flat_funded_reconciled':True}
+
+def run_sync(env: Mapping[str,str] | None = None, on_result: Callable[[dict[str, Any], float], None] | None = None) -> None:
     config=os.environ if env is None else env
     sequence=0
     last=None
@@ -162,5 +192,8 @@ def run_sync(env: Mapping[str,str] | None = None) -> None:
         if body!=last:
             print('KEY6030_OPS12 '+json.dumps(dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False),sort_keys=True),flush=True)
             last=body
-        print('KEY6030_OPS13_HEARTBEAT '+json.dumps(dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False,sequence=sequence,utc=datetime.now(timezone.utc).isoformat(),duration_ms=round((time.monotonic()-began)*1000)),sort_keys=True),flush=True)
+        heartbeat=dict(result,commit=config.get('RENDER_GIT_COMMIT','local'),mode='read_only',submissions_enabled=False,sequence=sequence,utc=datetime.now(timezone.utc).isoformat(),duration_ms=round((time.monotonic()-began)*1000))
+        if on_result is not None:
+            on_result(heartbeat,began)
+        print('KEY6030_OPS13_HEARTBEAT '+json.dumps(heartbeat,sort_keys=True),flush=True)
         time.sleep(60)
