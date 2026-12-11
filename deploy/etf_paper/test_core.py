@@ -313,6 +313,59 @@ class BasicPolicyTests(unittest.TestCase):
 
 
 
+
+class OperationalOpeningTests(unittest.TestCase):
+    setUp=DurablePreviewTests.setUp
+    fixture=DurablePreviewTests.fixture
+    def test_funded_opening_receipt_and_exact_basket(self):
+        from unittest.mock import Mock
+        vals,quotes,caps,_=self.fixture()
+        for row in quotes.values():
+            row.update(t='2026-12-11T09:30:00-05:00',bs=1000)
+            row['as']=1000
+        q=Mock()
+        def get(path,params=None,*,data=False):
+            if path=='/v2/clock':
+                return {'timestamp':'2026-12-11T09:30:01-05:00','is_open':True}
+            if path.startswith('/v2/assets/'):
+                return caps[path.split('/')[-1]]
+            if path=='/v2/stocks/quotes/latest':
+                return {'quotes':quotes}
+            raise AssertionError(path)
+        q.api.side_effect=get
+        q.today_signal.return_value=((None,'TMV',True),datetime.fromisoformat('2026-12-10').date())
+        orders=[dict(symbol=k,notional=v) for k,v in vals.items()]
+        q.make_plan.return_value=orders
+        gate=Mock(return_value={'sha256':'a'*64,'flat_funded_reconciled':True})
+        env={'APCA_API_KEY_ID':'x','APCA_API_SECRET_KEY':'y','KEY6030_PAPER_ACCOUNT_ID':'fixture'}
+        with TemporaryDirectory() as t, closing(pp.open_journal(Path(t),lambda _:True)) as db, patch.object(pp,'inspect_account',return_value=dict(binding='match',status='reconciled',account_fingerprint='test')), patch.object(pp,'paper_reader',return_value=lambda *_:None):
+            out=[]
+            gate.side_effect=[ValueError('funded_sync_stale')]
+            with self.assertRaises(pp.StageFailure):
+                pp.cycle(q,db,env,out.append,funded_gate=gate)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM opening_attempts').fetchone(),(0,))
+            gate.side_effect=None
+            q.make_plan.return_value=orders+[orders[0]]
+            with self.assertRaisesRegex(pp.Block,'unexpected_key_basket'):
+                pp.cycle(q,db,env,out.append,funded_gate=gate)
+            q.make_plan.return_value=orders
+            gate.side_effect=[gate.return_value,ValueError('funded_sync_stale')]
+            with self.assertRaises(pp.StageFailure):
+                pp.cycle(q,db,env,out.append,funded_gate=gate)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM opening_attempts').fetchone(),(0,))
+            gate.side_effect=None
+            self.assertEqual(pp.cycle(q,db,env,out.append,funded_gate=gate),'preview_recorded')
+            self.assertEqual(len(out),2)
+            record=json.loads(out[0].partition(' ')[2])
+            final=json.loads(out[1].partition(' ')[2])
+            self.assertTrue(record['operational_opening_pass'])
+            self.assertEqual(set(record['quote_snapshot']),set(vals))
+            self.assertEqual(final['funded_sync_sha256'],'a'*64)
+            self.assertEqual(final['status'],'opening_preview_validated')
+            self.assertFalse(final['execution_authorized'])
+            self.assertFalse(final['submissions_enabled'])
+            q.cycle.assert_not_called()
+
 class RuntimeDependencyTests(unittest.TestCase):
     def test_lock_matches_runtime_versions(self):
         import service
